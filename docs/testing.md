@@ -71,8 +71,10 @@ x86-64 and arm64 from the same source, must print the same thing under native
 mode, with the JIT and interpreted, as the arm64 build does running as itself.
 They cover the language, the end of an object's life including the last
 release coming from native code, Swift Concurrency, the libdispatch timing
-calls Concurrency's sleeps go through, and a minimal `import Dispatch`
-program whose `libswiftDispatch.dylib` runs as guest code. They need the
+calls Concurrency's sleeps go through, a minimal `import Dispatch`
+program whose `libswiftDispatch.dylib` runs as guest code, and a minimal
+`import Foundation` program whose NSString, `Data` and `Date` Swift overlay
+calls run through `libswiftFoundation.dylib` as guest code. They need the
 guest Swift and C++ runtimes (`make guest-swift`, `make guest-cxx`), and the
 overlay suite also needs `make guest-swift-overlays`; each skips without its
 guest libraries.

@@ -250,6 +250,13 @@
  * a CoreFoundation import CoreFoundation does not export bind silently to a
  * libSystem export of the same name.
  *
+ * Foundation's Swift interface is exported by Foundation.framework itself, so
+ * a Swift program's `_$s` imports name the virtual framework whose API
+ * database has stubs rather than bridges for them.  When the guest root has
+ * libswiftFoundation.dylib, native mode loads it for the first such import and
+ * answers from that x86_64 image instead; without it the virtual framework's
+ * answer stands.
+ *
  * A system library that a dependency names is not on disk at all on a modern
  * macOS - /usr/lib/libSystem.B.dylib exists only inside the cache - so in
  * native mode failing to read one is the ordinary case rather than a fault,
@@ -1872,6 +1879,40 @@ static void native_guest_runtime_for(OcerzCache *cache, DynImage *img, const Dyn
         OCERZ_LOG("dynamic: %s wanted %s for %s and it did not load\n", img->path, want, name);
 }
 
+/* Foundation's Swift interface is exported by Foundation.framework itself, so
+   its API database has only stubs for the `_$s` names a Swift program imports.
+   libswiftFoundation carries the x86_64 implementation for them; load it the
+   first time one of those imports binds and answer from it instead of the
+   virtual framework's stub. */
+static uint64_t native_foundation_overlay_resolve(OcerzCache *cache, DynImage *img, const DynImage *dep,
+                                                   const char *name, int *found)
+{
+    static const char *const foundation =
+        "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation";
+    static const char *const overlay = "/usr/lib/swift/libswiftFoundation.dylib";
+    char path[1024];
+    if (ocerz_mode != OCERZ_MODE_NATIVE || !dep->is_virtual ||
+        strcmp(dep->install_name, foundation) != 0 || strncmp(name, "_$s", 3) != 0)
+        return 0;
+    *found = 0;
+    DynImage *d = dimg_find_by_install_name(overlay);
+    if (!d) {
+        if (!native_guest_path(overlay, path, sizeof path))
+            return 0;
+        d = load_disk_dylib(cache, overlay, img, NULL);
+        if (!d) {
+            OCERZ_LOG("dynamic: %s wanted %s for %s and it did not load\n", img->path, overlay, name);
+            return 0;
+        }
+    }
+    if (d->is_virtual)
+        return 0;
+    uint64_t value = ocerz_image_self_resolve_ex(d, name, found);
+    if (*found)
+        OCERZ_LOG("dynamic: %s in %s bound in %s instead\n", name, foundation, overlay);
+    return value;
+}
+
 /*
  * OCERZ_STUB_MISSING=1 binds an import that no virtual library exports to a
  * placeholder instead of refusing the load, which in native mode fails the
@@ -2249,7 +2290,15 @@ static uint64_t resolve_import(OcerzCache *cache, DynImage *img, const char *nam
             }
             if (dep) {
                 native_guest_runtime_for(cache, img, dep, name);
-                value = ocerz_image_self_resolve_ex(dep, name, &found);
+                int overlay_found = 0;
+                uint64_t overlay_value = native_foundation_overlay_resolve(cache, img, dep, name,
+                                                                            &overlay_found);
+                if (overlay_found) {
+                    value = overlay_value;
+                    found = 1;
+                } else {
+                    value = ocerz_image_self_resolve_ex(dep, name, &found);
+                }
                 virtual_dep = ocerz_mode == OCERZ_MODE_NATIVE && ocerz_vdylib_have(tgt);
             }
             if (!found && !dep && tgt[0] != '@')

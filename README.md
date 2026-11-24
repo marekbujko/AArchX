@@ -226,8 +226,9 @@ each gate proves and lists the component suites.
 - Application compatibility is incomplete, and some system calls and framework
   behaviour are still missing.
 - Native mode runs Swift programs on a guest copy of the Swift runtime
-  (`make guest-swift`), and Dispatch's Swift overlay as guest code
-  (`make guest-swift-overlays`), but not yet the Swift APIs that system
+  (`make guest-swift`), and the Dispatch and Foundation Swift overlays as
+  guest code (`make guest-swift-overlays`; Foundation is pinned to NSString,
+  `Data` and `Date`), but not yet the rest of the Swift APIs that system
   frameworks export from the framework binaries themselves; it has no bridge
   for WebKit or GameKit, and stops with a named message on any call it cannot
   make.
