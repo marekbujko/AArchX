@@ -75,6 +75,16 @@ expect "the second pair of scripts runs it under ocerz -native" \
 got=$(env HOME="$home" CX_ROOT="${cxbin%/bin}" "$shims_native/wineserver" -k 2>&1)
 expect "its wineserver too" "$(printf 'OCERZ-A\n-native\n--\n%s/wineserver\n-k' "$cxbin")" "$got"
 
+printf '#!/bin/sh\necho "SDL handlers off: ${SDL_NO_SIGNAL_HANDLERS-unset}"\n' > "$work/ocerz-env"
+chmod 755 "$work/ocerz-env"
+app shims "$work/ocerz-env" || flunk "shims written again" "the app could not write them"
+got=$(for s in "$shims/wineloader" "$shims/wineserver" "$shims_native/wineloader" "$shims_native/wineserver"; do
+          env -u SDL_NO_SIGNAL_HANDLERS HOME="$home" CX_ROOT="${cxbin%/bin}" "$s" 2>&1
+      done)
+expect "all four scripts stop SDL catching signal 15 in Wine's device process" \
+    "$(printf 'SDL handlers off: 1\nSDL handlers off: 1\nSDL handlers off: 1\nSDL handlers off: 1')" "$got"
+app shims "$work/ocerz-a" || flunk "shims written a third time" "the app could not write them"
+
 mv "$work/ocerz-a" "$work/ocerz-a.gone"
 mkdir -p "$home/.aarchx"
 stand_in "$home/.aarchx/ocerz" OCERZ-INSTALLED

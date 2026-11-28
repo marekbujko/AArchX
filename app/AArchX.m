@@ -267,7 +267,15 @@ static NSString *shell_quote(NSString *s)
  * 0.9 still ran under 0.9 beside an installed 1.0.3, at twice the time to start a Windows program, and a
  * bottle switched by a copy that was then moved went back to Rosetta without a word.  The path written here
  * is still tried first, the places AArchX installs an ocerz after it, and every start of the app writes the
- * scripts again (refresh_crossover), so the AArchX opened last is the one bottles use. */
+ * scripts again (refresh_crossover), so the AArchX opened last is the one bottles use.
+ *
+ * Both scripts set SDL_NO_SIGNAL_HANDLERS.  The winedevice.exe that hosts Wine's game-controller driver loads
+ * SDL, and SDL catches signal 15 to make a quit event of it that nothing in Wine reads: that one process
+ * ignores the signal every other Wine process dies of.  macOS sends it to all of a launcher's processes at
+ * once when a launcher that has already exited is force-quit from the Dock, wineserver among them, and
+ * wineserver leaves at once without ending its programs as it does when it shuts down by itself.  So that
+ * winedevice.exe stayed, with nothing left that would end it: one of a Steam bottle was found running hours
+ * after its session.  Rosetta leaves the same process behind; with the variable set none is left. */
 static BOOL write_crossover_shims(NSString *ocerz)
 {
     for (NSString *dir in @[ crossover_shims(), crossover_shims_native() ]) {
@@ -281,6 +289,8 @@ static BOOL write_crossover_shims(NSString *ocerz)
                 @"# The first ocerz is the one of the AArchX opened last; the others are where AArchX installs one.\n"
                 @"export WINELOADER=\"$CX_ROOT/bin/wineloader\"\n"
                 @"export WINESERVER=\"$CX_ROOT/bin/wineserver\"\n"
+                @"# SDL in Wine's game-controller driver would catch signal 15 and leave a winedevice.exe behind.\n"
+                @"export SDL_NO_SIGNAL_HANDLERS=1\n"
                 @"for ocerz in %@ \"$HOME/.aarchx/ocerz\" /Applications/AArchX.app/Contents/Resources/aarchx/ocerz \\\n"
                 @"    \"$HOME/Applications/AArchX.app/Contents/Resources/aarchx/ocerz\" /opt/homebrew/bin/ocerz /usr/local/bin/ocerz; do\n"
                 @"    [ -x \"$ocerz\" ] && exec \"$ocerz\"%@ -- \"$CX_ROOT/bin/%@\" \"$@\"\n"

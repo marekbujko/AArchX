@@ -162,6 +162,14 @@ does not switch bottles and asks to be moved to Applications first: its path
 would be gone the next day. To use a CrossOver that Launch Services does not
 find, run `defaults write io.github.mont127.aarchx CrossOverPath /path/to/CrossOver.app`.
 
+The two scripts also set `SDL_NO_SIGNAL_HANDLERS=1`. The `winedevice.exe` that
+holds Wine's game-controller driver loads SDL, and SDL catches the signal macOS
+ends processes with. When macOS force-quits a launcher's processes, Quit on a
+Dock icon whose launcher has already exited for instance, `wineserver` ends at
+once without ending its programs, and that one `winedevice.exe` stays for
+hours with nothing left to end it. Rosetta leaves the same process behind.
+With the variable set it ends with the others.
+
 Unticking deletes the scripts and renames the originals back, so the launchers
 are byte for byte as CrossOver wrote them. Nothing inside CrossOver.app changes.
 While a bottle is ticked:

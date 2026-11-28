@@ -83,7 +83,8 @@ one in place of each launcher. The suite builds `app/AArchX.m` without its
 window and runs what it writes against a CrossOver and a home made in a
 temporary directory, whose programs print their own names and arguments: the
 `ocerz` a bottle runs under after AArchX was updated or moved, a launcher whose
-command names a CrossOver that has moved, a launcher CrossOver wrote again, and
+command names a CrossOver that has moved, a launcher CrossOver wrote again, the
+variable that keeps one of Wine's processes from outliving a force quit, and
 switching off putting every file back byte for byte. Nothing of the real home
 or of a real CrossOver is touched.
 
