@@ -13,9 +13,16 @@
 # getdents64, sendfile, prctl, sincos, the memory advice flags); code memory is
 # MAP_JIT and every write to it holds a JITWriteScope, since a thread sees such
 # memory writable or executable, never both; MADV_DONTNEED zero-fills through
-# MADV_ZERO as Linux's does; the 4 KB guard pages after code buffers are left
-# out, 16 KB host pages being larger than the space they guard; and the code
-# cache, which needs mremap, refuses to run.  For ocerz's own needs: every
+# MADV_ZERO as Linux's does; the guard page behind the buffer a block is
+# compiled into is a 16 KB host page, placed where the buffer's last 4 KB page
+# begins, because the compiler sizes that buffer from an estimate and counts
+# on the fault there to start over with a larger one (src/fex.cpp answers it),
+# while the 4 KB guard after a shared code buffer, which is only ever filled
+# by checked copies, is left out; and the code cache, which needs mremap,
+# refuses to run.  A signal handler can ask whether an address lies in any
+# code buffer that exists, not only in those the asking thread has adopted,
+# since a thread runs blocks of a buffer before its own backend adopts it.
+# For ocerz's own needs: every
 # guest load and store, and the frontend's code fetch, go through
 # FEXCore::GuestMap, which ocerz sets in a Wine process (whose low 4 GB live
 # elsewhere); rdtsc reads the timer FEXCore::TSCTimer names, which ocerz sets to

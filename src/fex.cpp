@@ -103,8 +103,10 @@
 #include <FEXCore/IR/IR.h>
 #include <FEXCore/Utils/ArchHelpers/Arm64.h>
 #include <FEXCore/Utils/LogManager.h>
+#include <FEXCore/Utils/LongJump.h>
 
 #include <csetjmp>
+#include <dlfcn.h>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -137,6 +139,7 @@ constexpr uint16_t MACOS_USER_CS = 0x2b;
 constexpr uint16_t MACOS_USER_SS = 0x23;
 constexpr uint16_t MACOS_USER_CS32 = 0x1b;
 constexpr size_t CALLRET_GUARD = 16384;
+constexpr size_t JIT_GUARD_SIZE = 16384;   /* the host page behind FEXCore's compile buffer (tools/fex-macos.patch) */
 constexpr size_t CALLRET_SIZE = FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE;
 /* The thread's segment table follows the call-return stack's top guard, 64 KB, as far as a selector reaches:
  * translated code reads it through FEXCore::GuestMap and FEXCore's frontend reads it directly, so the mapping lies
@@ -859,8 +862,31 @@ extern "C" int ocerz_fex_fault(int sig, siginfo_t *si, void *uc)
     if (a >= OCERZ_COMMPAGE_LO && a < OCERZ_COMMPAGE_HI && commpage_load(&mc->__ss, *(const uint32_t *)pc))
         return 1;
     if (!g_ctx->IsAddressInCodeBuffer(ft->thread, pc) &&
-        (uint64_t)(uintptr_t)si->si_addr - (uint64_t)(uintptr_t)ft->thread->InterruptFaultPage >= sizeof ft->thread->InterruptFaultPage)
+        (uint64_t)(uintptr_t)si->si_addr - (uint64_t)(uintptr_t)ft->thread->InterruptFaultPage >= sizeof ft->thread->InterruptFaultPage) {
+        /* FEXCore's compiler writes a block into a buffer sized from an estimate and lets the write run into the guard
+         * page behind it when the estimate was low.  Its frontend then sends it back to the start of the compile,
+         * which doubles the estimate (Arm64JITCore::CompileCode).  Guest address translation adds some twenty
+         * instructions to a memory access, so a block of many accesses overruns the estimate where FEX's own never
+         * would. */
+        if (ft->thread->JITGuardPage && a - ft->thread->JITGuardPage < JIT_GUARD_SIZE) {
+            FEXCore::UncheckedLongJump::ManuallyLoadJumpBuf(ft->thread->RestartJump, ft->thread->JITGuardOverflowArgument,
+                                                            (uint64_t *)&mc->__ss.__x[0], (__uint128_t *)&mc->__ns.__v[0],
+                                                            (uint64_t *)&mc->__ss.__pc);
+            return 1;
+        }
+        /* Any other fault in FEXCore's own code while it holds its locks is not the guest's, and crash_handler leaves
+         * through a jump that releases none of them: the next invalidation would wait for ever.  Say so. */
+        const uint64_t sections = ft->thread->CurrentFrame->State.DeferredSignalRefCount.Load();
+        if (sections) {
+            Dl_info at {};
+            dladdr((void *)pc, &at);
+            fprintf(stderr, "ocerz: fex: fault at %#llx inside FEXCore itself (%s+%#lx) with %llu of its lock sections"
+                    " open, guest rip %#llx\n", (unsigned long long)a, at.dli_sname ? at.dli_sname : "?",
+                    (unsigned long)(pc - (uintptr_t)at.dli_saddr), (unsigned long long)sections,
+                    (unsigned long long)ft->thread->CurrentFrame->State.rip);
+        }
         return 0;
+    }
     const uint64_t esr = mc->__es.__esr, ec = (esr >> 26) & 0x3f;
     if (a - (uint64_t)(uintptr_t)ft->thread->InterruptFaultPage < sizeof ft->thread->InterruptFaultPage)
         return interrupt_stop(ft, mc);

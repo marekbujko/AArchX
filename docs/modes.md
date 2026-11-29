@@ -138,6 +138,9 @@ What it needs and what it does not do yet:
   memory elsewhere, and FEXCore finds it there as AArchX's translator does.
   Making a new Wine prefix takes 29 s, against 12 s with AArchX's translator
   and 8 s with Rosetta ([Performance](performance.md) has more).
+- Steam's Windows client does not run under `-fex` yet. It starts and logs
+  its first lines, then its browser helper crashes in code its JavaScript
+  engine generates. It runs with AArchX's translator, in both modes.
 - x87 arithmetic is computed in software at full 80-bit precision and can
   round differently from Rosetta.
 - Features of AArchX's own translator, such as the translation cache, do not

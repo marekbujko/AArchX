@@ -11,6 +11,28 @@ index 2d2dfde..a9f2738 100644
    message(FATAL_ERROR "Unsupported system type ${CMAKE_SYSTEM_NAME}."
      " FEX only supports Linux and Windows."
      " If you believe this is in error, file an issue.")
+diff --git a/FEXCore/Source/Interface/Context/Context.cpp b/FEXCore/Source/Interface/Context/Context.cpp
+index 7e0aafa..ddea626 100644
+--- a/FEXCore/Source/Interface/Context/Context.cpp
++++ b/FEXCore/Source/Interface/Context/Context.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: MIT
+ #include "Interface/Context/Context.h"
+ #include "Interface/Core/OpcodeDispatcher.h"
++#include "Interface/Core/SharedCodeBufferManager.h"
+ #include "Interface/Core/Dispatcher/Dispatcher.h"
+ #include "Interface/Core/X86Tables/X86Tables.h"
+ 
+@@ -53,7 +54,8 @@ FEXCore::CPUID::FunctionResults FEXCore::Context::ContextImpl::RunCPUIDFunctionN
+ }
+ 
+ bool FEXCore::Context::ContextImpl::IsAddressInCodeBuffer(FEXCore::Core::InternalThreadState* Thread, uintptr_t Address) const {
+-  return Thread->CPUBackend->IsAddressInCodeBuffer(Address) || CodeCache.IsAddressInMappedCodeBuffer(Address);
++  return Thread->CPUBackend->IsAddressInCodeBuffer(Address) || CodeCache.IsAddressInMappedCodeBuffer(Address) ||
++         CPU::IsAddressInAnyCodeBuffer(Address);
+ }
+ 
+ bool FEXCore::Context::ContextImpl::RequiresRelocatableConstants() const {
 diff --git a/FEXCore/Source/Interface/Context/Context.h b/FEXCore/Source/Interface/Context/Context.h
 index 9b91055..3258c58 100644
 --- a/FEXCore/Source/Interface/Context/Context.h
@@ -410,7 +432,7 @@ index c2b1d8e..68b273f 100644
  
    const auto Dst = GetReg(Node);
 diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
-index 2a7e575..0b9f0fb 100644
+index 2a7e575..5526011 100644
 --- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 +++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 @@ -11,6 +11,7 @@ desc: Main glue logic of the arm64 splatter backend
@@ -454,7 +476,21 @@ index 2a7e575..0b9f0fb 100644
  
    const auto PrevNumAllocations = Relocations.size();
  
-@@ -983,6 +989,12 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+@@ -886,7 +892,13 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
+ 
+   // Fairly excessive buffer range to make sure we don't overflow
+   // One page baseline, plus SSANodeMultipler bytes, plus another page for guard page.
++#ifdef __APPLE__
++  // The guard is a 16 KB host page (PooledAllocatorVirtualWithGuard), so the usable range ends on one.
++  const uint32_t DesiredBufferRange =
++    AlignUp(FEXCore::Utils::FEX_PAGE_SIZE * 2 + SSACount * SSANodeMultiplier, 16384) + FEXCore::Utils::FEX_PAGE_SIZE;
++#else
+   const uint32_t DesiredBufferRange = AlignUp(FEXCore::Utils::FEX_PAGE_SIZE * 2 + SSACount * SSANodeMultiplier, FEXCore::Utils::FEX_PAGE_SIZE);
++#endif
+ 
+   // JIT output is first written to a temporary buffer and later relocated to the CodeBuffer.
+   // This minimizes lock contention of CodeBufferWriteMutex.
+@@ -983,6 +995,12 @@ CPUBackend::CompiledCode Arm64JITCore::CompileCode(uint64_t Entry, uint64_t Size
        PendingTargetLabel = nullptr;
  
        BindOrRestart(Target);
@@ -467,7 +503,7 @@ index 2a7e575..0b9f0fb 100644
      }
  
      for (auto [CodeNode, IROp] : IR->GetCode(BlockNode)) {
-@@ -1175,6 +1187,7 @@ CPUBackend::CompiledCode Arm64JITCore::LoadCachedCode(std::span<const uint8_t> H
+@@ -1175,6 +1193,7 @@ CPUBackend::CompiledCode Arm64JITCore::LoadCachedCode(std::span<const uint8_t> H
    // we stored it aligned, better still be?
    LOGMAN_THROW_A_FMT(HostBytes.size() % 16 == 0, "Needs to be 16B aligned!");
    auto AllocatedInfo = AllocateCodeBufferInSharedCache(HostBytes.size());
@@ -1192,12 +1228,65 @@ index f61b592..8c8030e 100644
      SetCurrentCodeBlock(DefaultBlock);
      StartNewBlock();
 diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
-index eee5023..3709874 100644
+index eee5023..2a707ff 100644
 --- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
 +++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
-@@ -21,12 +21,15 @@ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
+@@ -3,6 +3,8 @@
+ #include "Interface/Core/SharedCodeBufferManager.h"
+ 
+ #include <FEXCore/fextl/memory.h>
++
++#include <atomic>
+ #include <FEXCore/Utils/AllocatorHooks.h>
+ #include <FEXCore/Utils/LogManager.h>
+ #include <FEXCore/Utils/MathUtils.h>
+@@ -16,17 +18,59 @@ static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024 * 16;
+ // We don't want to move above 128MB atm because that means we will have to encode longer jumps
+ static constexpr size_t MAX_CODE_SIZE = 1024 * 1024 * 128;
+ 
++namespace {
++// The buffers that exist: base in one word, end in the other, a free slot's base 0.  A slot is claimed by its base
++// and its end is published after, so a reader that sees the base early finds an empty range, never a wrong one.
++constexpr size_t MaxLiveCodeBuffers = 256;
++std::atomic<uintptr_t> LiveCodeBufferBase[MaxLiveCodeBuffers];
++std::atomic<uintptr_t> LiveCodeBufferEnd[MaxLiveCodeBuffers];
++
++void NoteCodeBuffer(uintptr_t Base, uintptr_t End) {
++  for (size_t i = 0; i < MaxLiveCodeBuffers; ++i) {
++    uintptr_t Free = 0;
++    if (LiveCodeBufferBase[i].compare_exchange_strong(Free, Base)) {
++      LiveCodeBufferEnd[i].store(End);
++      return;
++    }
++  }
++}
++
++void ForgetCodeBuffer(uintptr_t Base) {
++  for (size_t i = 0; i < MaxLiveCodeBuffers; ++i) {
++    if (LiveCodeBufferBase[i].load() == Base) {
++      LiveCodeBufferEnd[i].store(0);
++      LiveCodeBufferBase[i].store(0);
++      return;
++    }
++  }
++}
++} // namespace
++
++bool IsAddressInAnyCodeBuffer(uintptr_t Address) {
++  for (size_t i = 0; i < MaxLiveCodeBuffers; ++i) {
++    const uintptr_t Base = LiveCodeBufferBase[i].load(std::memory_order_relaxed);
++    if (Base && Address >= Base && Address < LiveCodeBufferEnd[i].load(std::memory_order_relaxed)) {
++      return true;
++    }
++  }
++  return false;
++}
++
+ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
+   : AllocatedSize(Size) {
    Ptr = static_cast<uint8_t*>(FEXCore::Allocator::VirtualAlloc(Size, true));
    LOGMAN_THROW_A_FMT(!!Ptr, "Couldn't allocate code buffer");
++  NoteCodeBuffer(reinterpret_cast<uintptr_t>(Ptr), reinterpret_cast<uintptr_t>(Ptr) + UsableSize());
  
 -  // Protect the last page of the allocated buffer to trigger SIGSEGV on write access
 +  // Protect the last page of the allocated buffer to trigger SIGSEGV on write access.
@@ -1212,6 +1301,30 @@ index eee5023..3709874 100644
  
    if (ShouldBeNamed) {
      FEXCore::Allocator::VirtualName("FEXMemJIT", Ptr, Size);
+@@ -42,6 +86,7 @@ CodeBuffer::CodeBuffer(size_t Size, bool ShouldBeNamed)
+ }
+ 
+ CodeBuffer::~CodeBuffer() {
++  ForgetCodeBuffer(reinterpret_cast<uintptr_t>(Ptr));
+   FEXCore::Allocator::VirtualFree(Ptr, AllocatedSize);
+ }
+ 
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
+index be7de21..3421235 100644
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.h
+@@ -20,6 +20,11 @@ struct GuestToHostMap;
+ }
+ 
+ namespace FEXCore::CPU {
++// Whether Address lies in any code buffer that exists, whichever thread last adopted it.  A thread runs blocks of
++// a buffer its own backend has not adopted yet when it reaches them through blocks other threads linked, so its
++// backend's answer is not enough for a signal handler deciding whether a fault is translated code's.  Lock-free.
++bool IsAddressInAnyCodeBuffer(uintptr_t Address);
++
+ struct CodeBuffer {
+   fextl::unique_ptr<GuestToHostMap> LookupCache;
+ 
 diff --git a/FEXCore/Source/Utils/Allocator.cpp b/FEXCore/Source/Utils/Allocator.cpp
 index 5196223..0710840 100644
 --- a/FEXCore/Source/Utils/Allocator.cpp
@@ -1736,24 +1849,47 @@ index af59a6e..c1cf855 100644
  static inline void WaitPred(T* Futex, T ComparisonValue) {
    auto AtomicFutex = std::atomic_ref<T>(*Futex);
 diff --git a/FEXCore/include/FEXCore/Utils/ThreadPoolAllocator.h b/FEXCore/include/FEXCore/Utils/ThreadPoolAllocator.h
-index 69e410c..1df7003 100644
+index 69e410c..bd996fe 100644
 --- a/FEXCore/include/FEXCore/Utils/ThreadPoolAllocator.h
 +++ b/FEXCore/include/FEXCore/Utils/ThreadPoolAllocator.h
-@@ -420,11 +420,14 @@ public:
+@@ -418,6 +418,29 @@ public:
+   }
+ 
  private:
++#ifdef __APPLE__
++  // macOS pages are 16 KB, so the guard cannot be the buffer's last FEX page.  The mapping is made longer instead:
++  // everything before that last FEX page, rounded up to a host page, and one host page of guard behind it.  A size
++  // whose last FEX page begins on a host page boundary (Arm64JITCore::CompileCode asks for such) has its guard exactly
++  // where the buffer's users expect it.
++  static constexpr size_t HostPageSize = 16384;
++  static size_t GuardOffset(size_t Size) {
++    return AlignUp(Size - FEXCore::Utils::FEX_PAGE_SIZE, HostPageSize);
++  }
++
++  void* Alloc(size_t Size) override {
++    auto Ptr = FEXCore::Allocator::VirtualAlloc(GuardOffset(Size) + HostPageSize);
++    if (!FEXCore::Allocator::VirtualProtect(reinterpret_cast<uint8_t*>(Ptr) + GuardOffset(Size), HostPageSize,
++                                            FEXCore::Allocator::ProtectOptions::None)) {
++      LogMan::Msg::EFmt("Failed to mprotect the guard page of a code buffer.");
++    }
++    return Ptr;
++  }
++
++  void Free(void* Ptr, size_t Size) override {
++    FEXCore::Allocator::VirtualFree(Ptr, GuardOffset(Size) + HostPageSize);
++  }
++#else
    void* Alloc(size_t Size) override {
      auto Ptr = FEXCore::Allocator::VirtualAlloc(Size);
-+#ifndef __APPLE__
-+    // Not on macOS: its 16 KB host pages would put the guard over space still in use.
      uintptr_t LastPageAddr = AlignDown(reinterpret_cast<uintptr_t>(Ptr) + Size - 1, FEXCore::Utils::FEX_PAGE_SIZE);
-     if (!FEXCore::Allocator::VirtualProtect(reinterpret_cast<void*>(LastPageAddr), FEXCore::Utils::FEX_PAGE_SIZE,
-                                             FEXCore::Allocator::ProtectOptions::None)) {
-       LogMan::Msg::EFmt("Failed to mprotect last page of code buffer.");
-     }
+@@ -434,6 +457,7 @@ private:
+   void Free(void* Ptr, size_t Size) override {
+     FEXCore::Allocator::VirtualFree(Ptr, Size);
+   }
 +#endif
-     if (Name) {
-       FEXCore::Allocator::VirtualName(Name, Ptr, Size);
-     }
+ 
+   const char* Name {};
+ };
 diff --git a/FEXCore/include/FEXCore/Utils/WritePriorityMutex.h b/FEXCore/include/FEXCore/Utils/WritePriorityMutex.h
 index bf1bd2b..f6f39cc 100644
 --- a/FEXCore/include/FEXCore/Utils/WritePriorityMutex.h
