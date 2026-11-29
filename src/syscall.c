@@ -6156,7 +6156,27 @@ static int dispatch_bsd(OcerzVM *vm, OcerzCPU *cpu, int num)
 static int dispatch_bsd_at(OcerzVM *vm, OcerzCPU *cpu, int num, uint64_t stack_skip)
 {
     if (num == 0) {
-        int real = (int)(cpu->gpr[OCERZ_RDI] & 0xffffff);
+        /* The number of an indirect call is its first argument, and a number carrying another class than BSD's is
+         * not a BSD call.  Rosetta answers a class of its own this way (7): Apple's libd3dshared, which Wine builds
+         * with the Game Porting Toolkit load, registers every region of 32-bit Windows code with call 9 of it.
+         * Stripped of its class that call is link, with the region's two ends for paths, and its neighbours are
+         * unlink and chmod.  ocerz is not Rosetta and has none of these calls, so the answer is the kernel's for a
+         * number it does not know. */
+        uint32_t whole = (uint32_t)cpu->gpr[OCERZ_RDI];
+        uint32_t named_class = whole >> 24;
+        if (named_class != 0 && named_class != 2) {
+            static uint8_t said[256];
+            if (vm->strace || (named_class != 7 && !said[named_class])) {
+                said[named_class] = 1;
+                fprintf(stderr, "ocerz: indirect system call %#x has class %u, which is not BSD's%s -> ENOSYS rip=%#llx"
+                        " rsi=%#llx rdx=%#llx\n", whole, named_class, named_class == 7 ? " but Rosetta's own" : "",
+                        (unsigned long long)cpu->rip, (unsigned long long)cpu->gpr[OCERZ_RSI],
+                        (unsigned long long)cpu->gpr[OCERZ_RDX]);
+            }
+            ret_err(cpu, ENOSYS);
+            return OCERZ_STEP_OK;
+        }
+        int real = (int)(whole & 0xffffff);
         uint64_t r9_save = cpu->gpr[OCERZ_R9];
         cpu->gpr[OCERZ_RDI] = cpu->gpr[OCERZ_RSI];
         cpu->gpr[OCERZ_RSI] = cpu->gpr[OCERZ_RDX];

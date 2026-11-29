@@ -1115,6 +1115,32 @@ int main(void) {
   puts(c > before && c <= after && ms >= 90 ? "fork clock ok" : "fork clock differs");
   return 0;
 }' 'fork clock ok' 0
+# An indirect system call whose number carries another class than BSD's is not a BSD call.  Rosetta answers class 7
+# itself, and Apple's libd3dshared registers every region of 32-bit Windows code with call 9 of it; with the class
+# masked off that was link, here with two real paths, so the file it must not make is looked for.
+run_case dindirect_class '
+#include <errno.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#include <unistd.h>
+int main(void) {
+  char from[] = "/tmp/ocerz-dindirect-XXXXXX", to[64];
+  int fd = mkstemp(from);
+  if (fd < 0) return 1;
+  close(fd);
+  snprintf(to, sizeof to, "%s.linked", from);
+  errno = 0;
+  int rc = syscall(0x7000009, from, to);
+  int e = errno;
+  struct stat st;
+  int made = stat(to, &st) == 0;
+  unlink(to);
+  unlink(from);
+  errno = 0;
+  int plain = syscall(20);
+  puts(made ? "made a hard link" : rc == -1 && e == ENOSYS && plain == getpid() ? "not a BSD call" : "wrong answer");
+  return 0;
+}' 'not a BSD call' 0
 # A call through a null pointer is a SIGSEGV at address 0 the handler can leave, each time: under -fex it was a
 # fault in FEXCore's compiler reading code at 0, then a branch to host address 0 from an empty lookup entry.
 run_case dnull_call '
