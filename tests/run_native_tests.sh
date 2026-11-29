@@ -53,11 +53,23 @@
 #
 # Keeping 71 and 72 alive still matters, and both now need their own fixture.
 # 71 means nothing bound, so the loader never handed control to the guest at
-# all; native_unbound pins it with a two-line program calling pcap_lib_version
-# from libpcap, a library native mode synthesizes no image for. It used to call
-# getpwnam, until the generated libSystem database exported every function the
-# real libSystem does and getpwnam bound, and then sqlite3_libversion, until
-# libsqlite3 got a database of its own. 72 means
+# all; native_unbound pins it with a two-line program calling ffi_prep_cif
+# from libffi, a library native mode synthesizes no image for. It shares the
+# missing library with native_check so the exit-71 path does not depend on a
+# private library remaining linkable. The fixture used to call getpwnam, until
+# the generated libSystem database exported every function the real libSystem
+# does and getpwnam bound, then sqlite3_libversion, until libsqlite3 got a
+# database of its own, and then pcap_lib_version, until libpcap got one.
+#
+# libpcap keeps its old question as a comparison against the same programs
+# built for arm64: one asks pcap_lib_version, and one passes stdout's FILE
+# object to pcap_dump_fopen and writes a fixed packet. The answer and the
+# stream bytes must agree exactly in native mode under the JIT and the
+# interpreter. The stream half is there because libpcap's database treats
+# __sFILE as opaque; only a crossing can show whether the host library accepts
+# the stream object stdout names.
+#
+# 72 means
 # everything bound and the guest ran, and what is missing is the bridge behind
 # one export rather than the export itself; xbench_dyn no longer reaches it, so
 # bridge_unimpl pins it with a program whose only import is asl_log, which the
@@ -1220,8 +1232,8 @@
 # dl_refusals is native mode's own: every dlopen it makes must fail, and fail
 # with a message that says why, the image count unchanged afterwards and a
 # second dlerror answering nothing. An arm64-only dylib on disk, a library the
-# host's shared cache has but no API database describes, libpcap, reached by
-# path and by the bare name libpcap.A.dylib, a guest dylib whose dependency has
+# host's shared cache has but no API database describes, libmdns, reached by
+# path and by the bare name libmdns.dylib, a guest dylib whose dependency has
 # been deleted,
 # and one whose dependency no longer exports a symbol it imports, twice, with
 # the same message both times, which is what a load that was not rolled back
@@ -10366,8 +10378,8 @@ int main(void)
         *slash = 0;
 
     CK(refused("arm64", path_of("libdlarm.dylib", path, sizeof path), 0, 0));
-    CK(refused("hostlib", "/usr/lib/libpcap.A.dylib", 0, 0));
-    CK(refused("bare", "libpcap.A.dylib", 0, 0));
+    CK(refused("hostlib", "/usr/lib/libmdns.dylib", 0, 0));
+    CK(refused("bare", "libmdns.dylib", 0, 0));
     CK(refused("missingdep", path_of("libdlneedsgone.dylib", path, sizeof path), first, sizeof first));
     CK(refused("missingsym", path_of("libdlneedsym.dylib", path, sizeof path), second, sizeof second));
     CK(refused("missingsym", path_of("libdlneedsym.dylib", path, sizeof path), first, sizeof first) &&
@@ -10388,7 +10400,7 @@ int main(void)
     CK(cf != 0 && dlsym(cf, "CFStringGetLength") != 0 && _dyld_image_count() == before + 1);
     CK(cf != 0 && strcmp(_dyld_get_image_name(before),
                          "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation") == 0);
-    CK(dlopen_preflight("/usr/lib/libSystem.B.dylib") && !dlopen_preflight("/usr/lib/libpcap.A.dylib"));
+    CK(dlopen_preflight("/usr/lib/libSystem.B.dylib") && !dlopen_preflight("/usr/lib/libmdns.dylib"));
     text("preflight", dlerror());
 
     cb_begin(TAG, m);
@@ -15676,8 +15688,8 @@ case_dl_refusals() {
     elif [ -z "$reason" ]; then
         reason="$(dl_refusal_reason "$jo" \
             arm64 "$DL_REFUSED" arm64 "has no x86_64 slice" \
-            hostlib "$DL_REFUSED" hostlib "'/usr/lib/libpcap.A.dylib' is in the host's shared cache" \
-            bare "$DL_REFUSED" bare "'/usr/lib/libpcap.A.dylib'" \
+            hostlib "$DL_REFUSED" hostlib "'/usr/lib/libmdns.dylib' is in the host's shared cache" \
+            bare "$DL_REFUSED" bare "'/usr/lib/libmdns.dylib'" \
             missingdep "Library not loaded: @rpath/libdlgone.dylib" missingdep "Referenced from: $dir/libdlneedsgone.dylib" \
             missingsym "Symbol not found: _dl_vanishing" missingsym "Referenced from: $dir/libdlneedsym.dylib" \
             missingsym "Expected in: @rpath/libdlweak.dylib" \
@@ -15955,22 +15967,98 @@ EOC
     record "$name" "$reason" "exit=$rc out='$(cat "$out" 2>/dev/null)'"
 }
 
+case_native_libpcap() {
+    local name=native_libpcap reason="" d="$TMP/native_libpcap" rc rc_arm fixture mode
+    rm -rf "$d"; mkdir -p "$d"
+    if [ "$X86_CLANG" -ne 1 ]; then
+        echo "SKIP $name (no x86_64 clang toolchain)"
+        return
+    fi
+    cat > "$d/pcapver.c" <<'EOC'
+#include <stdio.h>
+#include <pcap.h>
+int main(void) { printf("%s\n", pcap_lib_version()); return 0; }
+EOC
+    cat > "$d/pcapstream.c" <<'EOC'
+#include <stdio.h>
+#include <string.h>
+#include <pcap.h>
+int main(void) {
+    unsigned char packet[4] = { 0, 1, 2, 3 };
+    struct pcap_pkthdr h;
+    memset(&h, 0, sizeof h);
+    h.ts.tv_sec = 1;
+    h.ts.tv_usec = 2;
+    h.caplen = sizeof packet;
+    h.len = sizeof packet;
+    pcap_t *p = pcap_open_dead(DLT_EN10MB, 65535);
+    if (!p) return 1;
+    pcap_dumper_t *dumper = pcap_dump_fopen(p, stdout);
+    if (!dumper) return 2;
+    pcap_dump((u_char *)dumper, &h, packet);
+    pcap_dump_close(dumper);
+    pcap_close(p);
+    return 0;
+}
+EOC
+    for fixture in pcapver pcapstream; do
+        if ! clang -arch x86_64 -fno-stack-protector -o "$d/$fixture" "$d/$fixture.c" -lpcap >"$d/$fixture.cc.log" 2>&1; then
+            record "$name" "the x86_64 $fixture fixture did not compile: $(grep -m1 error "$d/$fixture.cc.log" | cut -c1-160)"
+            return
+        fi
+        if ! clang -arch arm64 -fno-stack-protector -o "$d/$fixture.arm64" "$d/$fixture.c" -lpcap >"$d/$fixture.cc.arm64.log" 2>&1; then
+            record "$name" "the x86_64 $fixture fixture compiled and its arm64 build did not, which leaves the case without its host oracle: $(grep -m1 error "$d/$fixture.cc.arm64.log" | cut -c1-160)"
+            return
+        fi
+        run_bounded "$d/$fixture.arm64.out" "$d/$fixture.arm64.err" "$d/$fixture.arm64"
+        rc_arm=$?
+        if [ "$rc_arm" != 0 ] || [ ! -s "$d/$fixture.arm64.out" ]; then
+            record "$name" "the arm64 $fixture oracle exited $rc_arm with '$(cat "$d/$fixture.arm64.out")'"
+            return
+        fi
+    done
+    for mode in jit nojit; do
+        for fixture in pcapver pcapstream; do
+            if [ "$mode" = jit ]; then
+                run_bounded "$d/$fixture.$mode.out" "$d/$fixture.$mode.err" env OCERZ_NO_CACHE_HOLDER=1 "$OCERZ" -v -native "$d/$fixture"
+            else
+                run_bounded "$d/$fixture.$mode.out" "$d/$fixture.$mode.err" env OCERZ_NO_CACHE_HOLDER=1 "$OCERZ" -v -native -no-jit "$d/$fixture"
+            fi
+            rc=$?
+            if [ -z "$reason" ]; then
+                reason="$(native_run_reason "$rc" "$d/$fixture.$mode.out" "$d/$fixture.$mode.err")"
+                if [ -n "$reason" ]; then
+                    reason="$mode $fixture: $reason"
+                elif ! cmp -s "$d/$fixture.$mode.out" "$d/$fixture.arm64.out"; then
+                    reason="$mode $fixture does not agree byte for byte with the arm64 build"
+                fi
+            fi
+        done
+    done
+    record "$name" "$reason" "pcap_lib_version and pcap_dump_fopen agree with the arm64 builds"
+}
+
 case_native_unbound() {
     local name=native_unbound rc reason="" src="$TMP/unbound.c" bin="$TMP/unbound"
     local out="$TMP/native_unbound.out" err="$TMP/native_unbound.err"
     cat > "$src" <<'EOC'
-#include <pcap.h>
-int main(void) { return pcap_lib_version()[0] == 0; }
+extern int ffi_prep_cif(void *, int, unsigned, void *, void **);
+int main(void) { return ffi_prep_cif(0, 0, 0, 0, 0) == 0; }
 EOC
-    if ! clang -arch x86_64 -fno-stack-protector -o "$bin" "$src" -lpcap >/dev/null 2>&1; then
-        echo "SKIP $name (no x86_64 clang toolchain)"; return
+    if [ "$X86_CLANG" -ne 1 ]; then
+        echo "SKIP $name (no x86_64 clang toolchain)"
+        return
+    fi
+    if ! clang -arch x86_64 -fno-stack-protector -o "$bin" "$src" -lffi >/dev/null 2>&1; then
+        record "$name" "the x86_64 fixture did not compile"
+        return
     fi
     run_bounded "$out" "$err" "$OCERZ" -v -native "$bin"
     rc=$?
     if [ "$rc" -ne 71 ]; then
         reason="exit $rc, want 71"
-    elif ! grep -Fq "${NOBIND}_pcap_lib_version" "$out" "$err"; then
-        reason="no 'no bridge for _pcap_lib_version' line"
+    elif ! grep -Fq "${NOBIND}_ffi_prep_cif" "$out" "$err"; then
+        reason="no 'no bridge for _ffi_prep_cif' line"
     elif ! grep -Fq "$M0_SUMMARY" "$out" "$err"; then
         reason="no unresolved-import summary line"
     fi
@@ -16647,7 +16735,7 @@ case_dl_basic \
     callbacks "bit 0 is the add-image callback not called once per image already loaded when it was registered, 1 not called for the main executable, 2 nor for the dlopened dylib, 3 nor for the bundle, 4 called other than once per image in the list, 5 an image in the list the callback never saw" \
     version "bit 0 is dyld_get_active_platform not macOS, 1 dyld_get_program_min_os_version not the 12.0 the fixture was linked for, 2 dyld_get_program_sdk_version below it, 3 dyld_program_sdk_at_least wrong for 10.14 or 127.0, 4 _dyld_shared_cache_contains_path not true for libSystem, 5 true for the fixture's own dylib, 6 _dyld_is_memory_immutable true for heap memory"
 case_dl_refusals \
-    "bit 0 is the arm64-only dylib, 1 libpcap by path, 2 libpcap by bare name, 3 the dylib with a deleted dependency and 4 the dylib missing a symbol not refused with an error and the image count unchanged, 5 the second attempt at the last not failing with the same message, 6 a plain dylib not loading after those failures, 7 libc.dylib not answering libSystem with the program's own strlen, 8 RTLD_NOLOAD of libSystem not the same handle, 9 CoreFoundation loaded before anything asked, 10 CoreFoundation through its framework symlink not loading as one more image, 11 that image not named for its Versions/A install name, 12 dlopen_preflight wrong for libSystem or libpcap"
+    "bit 0 is the arm64-only dylib, 1 libmdns by path, 2 libmdns by bare name, 3 the dylib with a deleted dependency and 4 the dylib missing a symbol not refused with an error and the image count unchanged, 5 the second attempt at the last not failing with the same message, 6 a plain dylib not loading after those failures, 7 libc.dylib not answering libSystem with the program's own strlen, 8 RTLD_NOLOAD of libSystem not the same handle, 9 CoreFoundation loaded before anything asked, 10 CoreFoundation through its framework symlink not loading as one more image, 11 that image not named for its Versions/A install name, 12 dlopen_preflight wrong for libSystem or libmdns"
 case_env_native
 case_flag_beats_env
 case_last_flag_native
@@ -16655,6 +16743,7 @@ case_last_flag_cache
 case_bad_mode
 case_empty_mode
 case_native_static
+case_native_libpcap
 case_native_unbound
 case_native_float
 case_native_classic_bind
