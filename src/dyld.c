@@ -253,9 +253,11 @@
  * Foundation's Swift interface is exported by Foundation.framework itself, so
  * a Swift program's `_$s` imports name the virtual framework whose API
  * database has stubs rather than bridges for them.  When the guest root has
- * libswiftFoundation.dylib, native mode loads it for the first such import and
- * answers from that x86_64 image instead; without it the virtual framework's
- * answer stands.
+ * libswiftFoundation.dylib and OCERZ_SWIFT_FOUNDATION_OVERLAY is set, native
+ * mode loads it for the first such import and answers from that x86_64 image
+ * instead; the redirect is opt-in because the overlay can return an arm64
+ * tagged pointer x86_64 Swift does not expect, so without the variable the
+ * virtual framework's answer stands and unresolved imports are refused by name.
  *
  * A system library that a dependency names is not on disk at all on a modern
  * macOS - /usr/lib/libSystem.B.dylib exists only inside the cache - so in
@@ -1888,6 +1890,11 @@ static uint64_t native_foundation_overlay_resolve(OcerzCache *cache, DynImage *i
     char path[1024];
     if (ocerz_mode != OCERZ_MODE_NATIVE || !dep->is_virtual ||
         strcmp(dep->install_name, foundation) != 0 || strncmp(name, "_$s", 3) != 0)
+        return 0;
+    static int overlay_enabled = -1;
+    if (overlay_enabled < 0)
+        overlay_enabled = getenv("OCERZ_SWIFT_FOUNDATION_OVERLAY") ? 1 : 0;
+    if (!overlay_enabled)
         return 0;
     *found = 0;
     DynImage *d = dimg_find_by_install_name(overlay);
