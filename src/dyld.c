@@ -256,7 +256,7 @@
  * libswiftFoundation.dylib and OCERZ_SWIFT_FOUNDATION_OVERLAY is set to a
  * non-empty value other than 0, native mode loads it for the first such import
  * and answers from that x86_64 image instead; the redirect is opt-in because
- * the overlay can return an arm64 tagged pointer x86_64 Swift does not expect,
+ * the native runtime can return an arm64 tagged pointer x86_64 Swift does not expect,
  * so without an enabling value the virtual framework's answer stands and
  * unresolved imports are refused by name.
  *
