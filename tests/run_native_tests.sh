@@ -16038,6 +16038,72 @@ EOC
     record "$name" "$reason" "pcap_lib_version and pcap_dump_fopen agree with the arm64 builds"
 }
 
+# libRosetta has no .tbd and no header in the SDK, and is opened by name all the same: Apple's libd3dshared, which a
+# Wine built with the Game Porting Toolkit loads for every 32-bit Windows program, calls rosetta_get_runtime_version
+# through the pointer dlsym gave it without looking at it.  The version is the native library's, so the arm64 build
+# is its oracle; the two questions about translation are answered for the guest, which is translated.
+case_native_rosetta() {
+    local name=native_rosetta reason="" d="$TMP/native_rosetta" rc mode
+    rm -rf "$d"; mkdir -p "$d"
+    if [ "$X86_CLANG" -ne 1 ]; then
+        echo "SKIP $name (no x86_64 clang toolchain)"
+        return
+    fi
+    cat > "$d/rosetta.c" <<'EOC'
+#include <dlfcn.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    (void)argv;
+    void *library = dlopen("/usr/lib/libRosetta.dylib", RTLD_LOCAL);
+    if (!library) { puts("no libRosetta"); return 1; }
+    uint64_t (*version)(void) = (uint64_t (*)(void))dlsym(library, "rosetta_get_runtime_version");
+    bool (*current)(void) = (bool (*)(void))dlsym(library, "rosetta_is_current_process_translated");
+    bool (*process)(pid_t) = (bool (*)(pid_t))dlsym(library, "rosetta_is_process_translated");
+    if (!version || !current || !process) { puts("an export is missing"); return 2; }
+    printf("version %#llx\n", (unsigned long long)version());
+    if (argc > 1)
+        return 0;
+    printf("current %d self %d launchd %d\n", (int)current(), (int)process(getpid()), (int)process(1));
+    return 0;
+}
+EOC
+    if ! clang -arch x86_64 -fno-stack-protector -o "$d/rosetta" "$d/rosetta.c" >"$d/cc.log" 2>&1; then
+        record "$name" "the x86_64 fixture did not compile: $(grep -m1 error "$d/cc.log" | cut -c1-160)"
+        return
+    fi
+    if ! clang -arch arm64 -fno-stack-protector -o "$d/rosetta.arm64" "$d/rosetta.c" >"$d/cc.arm64.log" 2>&1; then
+        record "$name" "the arm64 build, the oracle for the version, did not compile: $(grep -m1 error "$d/cc.arm64.log" | cut -c1-160)"
+        return
+    fi
+    run_bounded "$d/arm64.out" "$d/arm64.err" "$d/rosetta.arm64" version-only
+    rc=$?
+    if [ "$rc" != 0 ] || ! grep -q '^version 0x' "$d/arm64.out"; then
+        echo "SKIP $name (this Mac's own libRosetta did not answer: exit $rc, '$(cat "$d/arm64.out")')"
+        return
+    fi
+    { cat "$d/arm64.out"; echo "current 1 self 1 launchd 0"; } > "$d/want.out"
+    for mode in jit nojit; do
+        if [ "$mode" = jit ]; then
+            run_bounded "$d/$mode.out" "$d/$mode.err" env OCERZ_NO_CACHE_HOLDER=1 "$OCERZ" -v -native "$d/rosetta"
+        else
+            run_bounded "$d/$mode.out" "$d/$mode.err" env OCERZ_NO_CACHE_HOLDER=1 "$OCERZ" -v -native -no-jit "$d/rosetta"
+        fi
+        rc=$?
+        if [ -z "$reason" ]; then
+            reason="$(native_run_reason "$rc" "$d/$mode.out" "$d/$mode.err")"
+            if [ -n "$reason" ]; then
+                reason="$mode: $reason"
+            elif ! cmp -s "$d/$mode.out" "$d/want.out"; then
+                reason="$mode printed '$(tr '\n' '|' < "$d/$mode.out")', want '$(tr '\n' '|' < "$d/want.out")'"
+            fi
+        fi
+    done
+    record "$name" "$reason" "the version is the arm64 build's and the guest is told it is translated"
+}
+
 case_native_unbound() {
     local name=native_unbound rc reason="" src="$TMP/unbound.c" bin="$TMP/unbound"
     local out="$TMP/native_unbound.out" err="$TMP/native_unbound.err"
@@ -16744,6 +16810,7 @@ case_bad_mode
 case_empty_mode
 case_native_static
 case_native_libpcap
+case_native_rosetta
 case_native_unbound
 case_native_float
 case_native_classic_bind

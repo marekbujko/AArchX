@@ -506,6 +506,28 @@ static int br_nothing(struct OcerzVM *vm, OcerzCPU *cpu)
     return br_answer(vm, cpu, 0);
 }
 
+/* libRosetta's two questions about translation (tools/sdkgen/overrides).  The
+   native library would answer them for the arm64 process ocerz is. */
+static int br_rosetta_current_translated(struct OcerzVM *vm, OcerzCPU *cpu)
+{
+    return br_answer(vm, cpu, 1);
+}
+
+static int br_rosetta_process_translated(struct OcerzVM *vm, OcerzCPU *cpu)
+{
+    static bool (*native_answer)(pid_t);
+    static int looked;
+    pid_t pid = (pid_t)cpu->gpr[OCERZ_RDI];
+    if (pid == getpid())
+        return br_answer(vm, cpu, 1);
+    if (!looked) {
+        void *library = dlopen("/usr/lib/libRosetta.dylib", RTLD_LAZY | RTLD_LOCAL);
+        native_answer = library ? (bool (*)(pid_t))dlsym(library, "rosetta_is_process_translated") : NULL;
+        looked = 1;
+    }
+    return br_answer(vm, cpu, native_answer && native_answer(pid) ? 1 : 0);
+}
+
 static int br_bzero(struct OcerzVM *vm, OcerzCPU *cpu)
 {
     uint64_t dst = cpu->gpr[OCERZ_RDI];
@@ -3546,6 +3568,8 @@ typedef struct BrHandler {
 
 static const BrHandler g_br_handlers[] = {
     { "nothing",         br_nothing },
+    { "rosetta_current_translated", br_rosetta_current_translated },
+    { "rosetta_process_translated", br_rosetta_process_translated },
     { "exit",            br_exit },
     { "exit_now",        br_exit_now },
     { "abort",           br_abort },

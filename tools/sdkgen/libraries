@@ -1,6 +1,7 @@
 # The libraries sdkgen knows how to generate, and how to read each one.
 #
 #     library <name> <install-name> <tbd path inside the SDK>
+#     library <name> <install-name> tools/sdkgen/own/<file>.tbd
 #     language c | objective-c
 #     pass <umbrella header in tools/sdkgen/headers> [-D<macro>=<value>]...
 #
@@ -33,6 +34,15 @@
 # __DARWIN_NON_CANCELABLE, and the $DARWIN_EXTSN variants of fopen, fdopen,
 # popen, getgroups, select and pselect want _DARWIN_C_SOURCE, and pselect and
 # select have a variant with both suffixes.
+#
+# A .tbd path under tools/sdkgen names a file of the generator's own, for a
+# library the SDK has no .tbd for.  libRosetta is the one such library: private,
+# with neither .tbd nor header, and asked for by name all the same.  Apple's
+# libd3dshared, which a Wine built with the Game Porting Toolkit loads for every
+# 32-bit Windows program, opens it with dlopen and calls
+# rosetta_get_runtime_version through the pointer dlsym returned without
+# looking at it, so a process with no libRosetta ends in a call to address 0.
+# Its .tbd and header here list the three exports that answer, as observed.
 #
 # libncurses is here for the shell rather than for curses programs: /bin/sh
 # execs bash, which links it for readline's terminal handling, and system and
@@ -733,3 +743,6 @@ pass SyncServices.h
 
 library libpcap /usr/lib/libpcap.A.dylib usr/lib/libpcap.A.tbd
 pass libpcap.h
+
+library libRosetta /usr/lib/libRosetta.dylib tools/sdkgen/own/libRosetta.tbd
+pass libRosetta.h

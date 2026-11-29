@@ -1789,3 +1789,17 @@ fn _locale_charset locale_charset p()
 library /usr/lib/libpcap.A.dylib
 
 opaque __sFILE
+
+# libRosetta's two questions about translation are put to the native library
+# by the process ocerz is, an arm64 one, and it answers no.  The guest is a
+# translated program and Rosetta's answer for it is yes, as sysctl.proc_translated
+# already says, so ocerz answers the question about the current process itself,
+# and the one about a pid when the pid is the guest's own.  Any other pid is the
+# native library's to answer.  rosetta_get_runtime_version crosses as it is:
+# the version of the Rosetta this Mac has, which is what the same call returns
+# in cache mode.
+
+library /usr/lib/libRosetta.dylib
+
+special _rosetta_is_current_process_translated rosetta_current_translated
+special _rosetta_is_process_translated rosetta_process_translated

@@ -2831,7 +2831,12 @@ int main(int argc, char **argv)
     load_overrides();
 
     const char *leaf = leaf_of(g_lib.install);
-    char *tbd_path = xprintf("%s/%s", g_sdk, g_lib.tbd);
+    /* A .tbd path under tools/sdkgen is the generator's own file, for a library
+       the SDK carries no .tbd for. */
+    static const char own[] = "tools/sdkgen/";
+    char *tbd_path = strncmp(g_lib.tbd, own, sizeof own - 1) == 0
+                         ? xprintf("%s/%s", g_tooldir, g_lib.tbd + sizeof own - 1)
+                         : xprintf("%s/%s", g_sdk, g_lib.tbd);
     TbdFile tbd;
     char err[1024];
     if (tbd_read(tbd_path, &tbd, err, sizeof err) != 0)
