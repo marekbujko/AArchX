@@ -179,6 +179,13 @@ remaining costs.
 
 ## How it works
 
+<p align="center">
+  <a href="https://youtu.be/14LH0H5fKIM"><img width="640" alt="Video: Open source Rosetta 2 alternative and how does it work? (AArchX)" src="https://i.ytimg.com/vi/14LH0H5fKIM/maxresdefault.jpg"></a>
+</p>
+
+The video [Open source Rosetta 2 alternative and how does it work?](https://youtu.be/14LH0H5fKIM)
+walks through the whole path, from launch to exit. In short:
+
 1. **Load.** AArchX maps the program into a reserved region of its own process,
    the guest arena, and builds the initial stack the kernel would.
 2. **Link.** Its own dynamic linker binds the program's imports, either against
