@@ -1879,11 +1879,6 @@ static void native_guest_runtime_for(OcerzCache *cache, DynImage *img, const Dyn
         OCERZ_LOG("dynamic: %s wanted %s for %s and it did not load\n", img->path, want, name);
 }
 
-/* Foundation's Swift interface is exported by Foundation.framework itself, so
-   its API database has only stubs for the `_$s` names a Swift program imports.
-   libswiftFoundation carries the x86_64 implementation for them; load it the
-   first time one of those imports binds and answer from it instead of the
-   virtual framework's stub. */
 static uint64_t native_foundation_overlay_resolve(OcerzCache *cache, DynImage *img, const DynImage *dep,
                                                    const char *name, int *found)
 {
