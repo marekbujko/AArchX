@@ -2,10 +2,11 @@
 # Swift overlay dylibs as guest code: import Dispatch links
 # /usr/lib/swift/libswiftDispatch.dylib unconditionally, while Foundation's
 # `_$s` imports are answered by /usr/lib/swift/libswiftFoundation.dylib only
-# when OCERZ_SWIFT_FOUNDATION_OVERLAY is set.  The same sources are compiled
-# for x86_64 and arm64, and the x86_64 builds under -native must match the
-# arm64 builds' output under both engines; the Foundation fixture also checks
-# that without the variable native mode still refuses it with exit 71.  Each
+# when OCERZ_SWIFT_FOUNDATION_OVERLAY has a non-empty value other than 0. The
+# same sources are compiled for x86_64 and arm64, and the x86_64 builds under
+# -native must match the arm64 builds' output under both engines; the
+# Foundation fixture also checks that unset, empty and 0 values still refuse
+# it with exit 71.  Each
 # fixture skips separately when its own guest libraries are absent.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -54,17 +55,24 @@ for test in native_dispatch_overlay native_foundation_overlay; do
     done
     "$work/$test.arm64" > "$work/$test.expected"
     if [ "$test" = native_foundation_overlay ]; then
-        args=(-native -v)
-        status=0
-        env -u OCERZ_SWIFT_FOUNDATION_OVERLAY OCERZ_GUEST_ROOT="$root" OCERZ_BRIDGESTAT=1 \
-            /usr/bin/perl -e 'alarm 120; exec @ARGV' "$repo/ocerz" "${args[@]}" "$work/$test.x86_64" \
-            > "$work/$test.off.out" 2> "$work/$test.off.err" || status=$?
-        if [ "$status" -ne 71 ] || ! grep -Fq 'no bridge for _$s10Foundation' "$work/$test.off.err"; then
-            echo "FAIL: native Swift overlay $test without OCERZ_SWIFT_FOUNDATION_OVERLAY exited $status, want 71 naming a Foundation Swift import" >&2
-            cat "$work/$test.off.err" >&2 || true
-            exit 1
-        fi
-        echo "PASS native Swift overlay $test default off"
+        for off in unset empty zero; do
+            args=(-native -v)
+            status=0
+            case "$off" in
+                unset) offenv=(env -u OCERZ_SWIFT_FOUNDATION_OVERLAY);;
+                empty) offenv=(env OCERZ_SWIFT_FOUNDATION_OVERLAY=);;
+                zero) offenv=(env OCERZ_SWIFT_FOUNDATION_OVERLAY=0);;
+            esac
+            "${offenv[@]}" OCERZ_GUEST_ROOT="$root" OCERZ_BRIDGESTAT=1 \
+                /usr/bin/perl -e 'alarm 120; exec @ARGV' "$repo/ocerz" "${args[@]}" "$work/$test.x86_64" \
+                > "$work/$test.off.$off.out" 2> "$work/$test.off.$off.err" || status=$?
+            if [ "$status" -ne 71 ] || ! grep -Fq 'no bridge for _$s10Foundation' "$work/$test.off.$off.err"; then
+                echo "FAIL: native Swift overlay $test default off ($off) exited $status, want 71 naming a Foundation Swift import" >&2
+                cat "$work/$test.off.$off.err" >&2 || true
+                exit 1
+            fi
+            echo "PASS native Swift overlay $test default off ($off)"
+        done
     fi
     for engine in jit interpreter; do
         args=(-native -v)

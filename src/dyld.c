@@ -253,11 +253,12 @@
  * Foundation's Swift interface is exported by Foundation.framework itself, so
  * a Swift program's `_$s` imports name the virtual framework whose API
  * database has stubs rather than bridges for them.  When the guest root has
- * libswiftFoundation.dylib and OCERZ_SWIFT_FOUNDATION_OVERLAY is set, native
- * mode loads it for the first such import and answers from that x86_64 image
- * instead; the redirect is opt-in because the overlay can return an arm64
- * tagged pointer x86_64 Swift does not expect, so without the variable the
- * virtual framework's answer stands and unresolved imports are refused by name.
+ * libswiftFoundation.dylib and OCERZ_SWIFT_FOUNDATION_OVERLAY is set to a
+ * non-empty value other than 0, native mode loads it for the first such import
+ * and answers from that x86_64 image instead; the redirect is opt-in because
+ * the overlay can return an arm64 tagged pointer x86_64 Swift does not expect,
+ * so without an enabling value the virtual framework's answer stands and
+ * unresolved imports are refused by name.
  *
  * A system library that a dependency names is not on disk at all on a modern
  * macOS - /usr/lib/libSystem.B.dylib exists only inside the cache - so in
@@ -1892,8 +1893,10 @@ static uint64_t native_foundation_overlay_resolve(OcerzCache *cache, DynImage *i
         strcmp(dep->install_name, foundation) != 0 || strncmp(name, "_$s", 3) != 0)
         return 0;
     static int overlay_enabled = -1;
-    if (overlay_enabled < 0)
-        overlay_enabled = getenv("OCERZ_SWIFT_FOUNDATION_OVERLAY") ? 1 : 0;
+    if (overlay_enabled < 0) {
+        const char *on = getenv("OCERZ_SWIFT_FOUNDATION_OVERLAY");
+        overlay_enabled = on && *on && strcmp(on, "0") != 0 ? 1 : 0;
+    }
     if (!overlay_enabled)
         return 0;
     *found = 0;
