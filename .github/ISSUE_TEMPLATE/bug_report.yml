@@ -12,7 +12,7 @@ body:
     attributes:
       label: ocerz version and commit
       description: The output of `./ocerz version`, and `git rev-parse --short HEAD` if you built it.
-      placeholder: "AArchX 1.0.5, 1a2b3c4"
+      placeholder: "AArchX 1.0.6, 1a2b3c4"
     validations:
       required: true
   - type: input
