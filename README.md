@@ -14,7 +14,7 @@
   <img alt="license" src="https://img.shields.io/badge/license-LGPL--2.1--or--later-blue.svg">
   <img alt="platform" src="https://img.shields.io/badge/platform-macOS%20Apple%20Silicon-lightgrey.svg">
   <img alt="language" src="https://img.shields.io/badge/C-C11-orange.svg">
-  <img alt="version" src="https://img.shields.io/badge/version-1.0-green.svg">
+  <img alt="version" src="https://img.shields.io/badge/version-1.0.6-green.svg">
 </p>
 
 > [!WARNING]
@@ -35,7 +35,8 @@ Mac's own arm64 frameworks, so they need no x86 system libraries at all.
 - **Real software runs.** Cocoa applications such as Safari and Discord, the
   macOS Steam client and games launched from it, 32-bit Mac games and apps that
   current macOS cannot run at all, Ollama, and Wine, including 32-bit Windows
-  programs through WoW64.
+  programs through WoW64, Windows Steam and games started from it such as
+  Counter-Strike 2.
 - **Fast where it counts.** Guest registers live in arm64 registers, flags are
   computed only where they are read, blocks are chained into superblocks, and
   hot string and memory routines run as hand-written arm64. Translations are
@@ -100,7 +101,7 @@ You need:
 
 ```sh
 make -j
-./ocerz version                       # AArchX 0.9
+./ocerz version                       # AArchX 1.0.6
 ./ocerz tests/guest/bin/hello         # a test program from this repository
 ./ocerz /Applications/Some.app       # a bundle runs the executable its Info.plist names
 ```
@@ -128,12 +129,13 @@ make apis
 | Hearts of Iron IV, Intel only | reaches its main menu in 23 s in cache mode and 22 s in native mode (Rosetta 16 s), and under `-fex` in both (October 2026) |
 | Ollama | command line and server work, and the menu-bar app runs |
 | Bundled apps: Chess, Calculator, TextEdit and others | open their windows (measured on macOS 26; arm64 only on macOS 27) |
-| Wine | 32-bit Notepad and WineMine through WoW64; Windows Steam reaches its main window; WineHQ's 32-bit Wine for macOS runs `cmd` through m32; Wine also runs under `-fex` (October 2026) |
+| Wine | 32-bit Notepad and WineMine through WoW64; Windows Steam reaches its main window, in native mode too since 1.0.6; WineHQ's 32-bit Wine for macOS runs `cmd` through m32; Wine also runs under `-fex` (October 2026) |
+| A Unity game from Windows Steam, under Wine with DXMT | plays; 205 fps at its main menu in native mode and 182 in cache mode, where Rosetta draws 219 to 238 (30 November 2026) |
 | Batman: Arkham Asylum, a 32-bit Mac game | plays through m32 at about 61 fps, launched from Steam and signed in to it (October 2026) |
 | Other 32-bit Mac games | Left 4 Dead 2 and Call of Duty: Modern Warfare 3 from Steam; AssaultCube, SuperTuxKart, Neverball, Battle for Wesnoth, Teeworlds, Nexuiz, ScummVM, DOSBox, Warzone 2100, Armagetron Advanced, Chocolate Doom, Enigma, Pingus, LinCity-NG and Sauerbraten (October 2026) |
 | 32-bit Mac apps | Adium, VLC 1.1.12 and Kega Fusion open their windows (October 2026) |
 | Older Intel apps, native mode | Transmission, Sequel Pro, HandBrake and VLC 2.2 open their windows (October 2026) |
-| Counter-Strike 2, under Wine with D3DMetal | reaches its window, then stops on an error Rosetta does not hit |
+| Counter-Strike 2, the Windows game under Wine | runs (November 2026) |
 | Photoshop | stops during startup; in native mode every import now binds (`ocerz -check`, October 2026) |
 
 Every result is dated and explained in [Compatibility](docs/compatibility.md),
@@ -169,11 +171,28 @@ Wine, measured the same day with the Wine 11 that MacNdCheese ships, and
 every access, even in a program with one thread, so a copy loop takes 5.8 times
 Rosetta's time, and it computes x87 in software.
 
+A game is a different shape of program from those kernels, and there Rosetta is
+still ahead. A Unity game from Windows Steam, under Wine with DXMT, at its main
+menu on 30 November 2026:
+
+| | Rosetta | AArchX, native mode | AArchX, cache mode |
+| --- | ---: | ---: | ---: |
+| Frames per second | 219 to 238 | 205 | 182 |
+| Busiest thread, share of a core | 48% | 95% | 93% |
+
+Rosetta is at the graphics card's limit there with half a core to spare, while
+AArchX is held by the game's main thread, which takes about twice the processor
+time per frame. That day's work took native mode from 183 to 205 fps: calls from
+a Wine process into the Mac's libraries went from 47 ns to 19, string and memory
+routines in Wine's memory layout from 8.3 times Rosetta's time to about the
+same, and indirect jumps and returns lost 12 to 18% of the main thread's cycles.
+
 AVX2 and FMA loops mostly beat Rosetta too, and a call from native mode into the
 Mac's frameworks costs about 17 ns. Startup is the weak spot: everything a large
 application runs is translated the first time it runs, so Windows Steam under
-Wine needs about 33 s to its main window where Rosetta needs 11 to 12, and
-short-lived programs like the ones above still start slower than under Rosetta.
+Wine needs about 19 s to its main window in native mode and 23 s in cache mode
+where Rosetta needs 14 (30 November 2026), and short-lived programs like the
+ones above still start slower than under Rosetta.
 [Performance](docs/performance.md) has every mode, the method and the
 remaining costs.
 
@@ -221,11 +240,11 @@ contributors.
 | x86-64 guest suite, interpreted and translated | 150 / 150 |
 | x86-64 differential, interpreter against JIT | 111 / 111 |
 | i386 differential, in each of two memory layouts | 40,044 / 40,044 |
-| dynamic-linking suite | 489 / 489 |
-| native-mode suite | 108 / 108 |
+| dynamic-linking suite | 498 / 498 |
+| native-mode suite | 110 / 110 |
 | 32-bit (m32) programs | 81 / 81, one more skipped without a Steam database |
 
-Counted on macOS 27 in November 2026. [Testing](docs/testing.md) says what
+Counted on macOS 27 on 30 November 2026. [Testing](docs/testing.md) says what
 each gate proves and lists the component suites.
 
 ## Limitations
@@ -241,7 +260,11 @@ each gate proves and lists the component suites.
 - x87 arithmetic computes in 64-bit doubles rather than 80-bit precision
   (loads and stores stay exact), MMX always
   runs in the interpreter, and a few AVX2 forms do as well.
-- Large applications start several times slower than under Rosetta.
+- Large applications start slower than under Rosetta, Windows Steam by about a
+  third in native mode.
+- A program whose time is spread over thousands of small functions, a game
+  engine above all, takes more processor time than under Rosetta: about twice
+  on the main thread of the game measured above.
 
 The full list is in [Compatibility](docs/compatibility.md#known-limitations) and
 [Native mode in depth](docs/native-mode.md#what-native-mode-cannot-run-yet).

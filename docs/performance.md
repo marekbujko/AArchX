@@ -222,7 +222,29 @@ The kernels above are tight loops, which keep a few blocks hot. A program whose 
 
 So the translation is about as long as Rosetta's and at 500 functions takes fewer cycles; what falls behind as the program grows is the caches. For the first half minute at 20,000 functions AArchX is also still re-translating about 10,000 blocks every three seconds, each of which bumps a tag of the per-site caches, so a short run measures that and not the steady state. Measured and ruled out as the cause: the amount of code emitted, the distance between blocks (1.6 KB of unused words added to every block cost 5%), the branch-direction counters, the placing of a call's continuation after it, and trips to the dispatcher.
 
-Two changes came out of it. An indirect jump, an indirect call and a `ret` each carried ninety words for the case their own cache misses, and a `ret` fifty more that nothing could reach; a program of 20,000 functions was 32 MB of code for 1.5 MB of x86. The unreachable words are gone and the others are one copy the blocks near it branch to, 18 MB (`OCERZ_NO_IND_SHARE=1`). And a site with more targets than its 32 entries now reads one entry of a 65,536-entry table all sites share before it probes the block table, whose two lines no cache holds (`OCERZ_NO_IND_WIDE=1`): 10% less time at 5,000 functions. In a Unity game under Wine in native mode the main thread went from 14.7 million cycles a frame to between 12.0 and 12.8 million with both; Rosetta's takes about 10.6 million there.
+Two changes came out of it. An indirect jump, an indirect call and a `ret` each carried ninety words for the case their own cache misses, and a `ret` fifty more that nothing could reach; a program of 20,000 functions was 32 MB of code for 1.5 MB of x86. The unreachable words are gone and the others are one copy the blocks near it branch to, 18 MB (`OCERZ_NO_IND_SHARE=1`). And a site with more targets than its 32 entries now reads one entry of a 65,536-entry table all sites share before it probes the block table, whose two lines no cache holds (`OCERZ_NO_IND_WIDE=1`): 10% less time at 5,000 functions. In a Unity game under Wine in native mode the main thread went from 14.7 million cycles a frame to between 12.0 and 12.8 million with both; the next section has the frame rates.
+
+## A game's frame rate, 30 November 2026
+
+A Unity game from Steam, the Windows build, run through the Wine that MacNdCheese ships with DXMT, at its main menu with the window in front (the game holds itself to 120 fps in the background, so a window that is not in front measures nothing). Frames are counted from the Metal HUD's log over about two minutes, on an M5 MacBook Air with macOS 27; the same Steam bottle and the same Wine for every row.
+
+| | frames per second | busiest thread |
+| --- | --- | --- |
+| Rosetta | 238 and 219 (median 244 and 234) | 48% of a core |
+| AArchX, native mode | 205 (median 205, best 222) | 95% of a core |
+| AArchX, cache mode | 182 (median 186) | 93% of a core |
+
+Rosetta is ahead, and by more than the frame rates show. The graphics card needs about 4.1 ms for a frame of that scene, so about 245 fps is all any translator can draw there, and Rosetta draws it with half of its main thread idle. AArchX is held by its main thread, which is the game engine's own code: 15.9 million instructions and 12.8 million cycles a frame against Rosetta's 11.2 million and 6.7 million. In a scene the processor limits, Rosetta would lead by about that ratio.
+
+What moved that day, in native mode, each measured with its switch in one build:
+
+| change | before | after |
+| --- | --- | --- |
+| a call from a Wine process into a Mac library made from inside the translated block (`OCERZ_NO_LOW_BRIDGE_FASTCALL=1`) | 47 ns for `getpid`, 70 ns for an Objective-C send | 19 ns, 41 ns |
+| `strlen`, `memcpy` and their kin answered in place in Wine's memory layout (`OCERZ_NO_LEAF_LOW=1`) | 8.3 times Rosetta's time on short strings | 0.84 to 1.07 times |
+| indirect jumps, calls and returns sharing their slow path and a wider cache (`OCERZ_NO_IND_SHARE=1`, `OCERZ_NO_IND_WIDE=1`) | 14.7 million main-thread cycles a frame, median 189 fps | 12.0 to 12.8 million, median 203 to 205 fps |
+
+At the start of the day the same scene ran at 183 fps in native mode and 150 in cache mode. A fanless machine loses a fifth of its frame rate over three runs in a row, so only runs made back to back, or the cycles a frame takes, are compared.
 
 ## String and memory routines in place
 

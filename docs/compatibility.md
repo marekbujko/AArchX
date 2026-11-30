@@ -282,12 +282,21 @@ others, because every memory access there checks its range. On 2026-10-01 it was
 11.16 with DXMT as well, which needed thread-specific data, signals and the
 cross-process memory calls Chromium's sandbox makes to be translated correctly.
 
-**Counter-Strike 2** under Wine with D3DMetal now loads D3DMetal and reaches
-its own window (2026-09-26), after a `dlopen` of an `@rpath` path was resolved
-against the calling image and a sandbox check made from a Wine thread's low
-stack stopped failing. It then stops on a fatal "Multiple entity classes have
-the same designer name" error that Rosetta never reaches.
-`OCERZ_EXE_ENV` exists to narrow that down inside `cs2.exe` alone.
+Since 1.0.6 Windows Steam also comes up in native mode, where Wine's own
+libraries are translated and everything below them is the Mac's arm64 code. On
+30 November 2026 its main window was up after 18.6 s in native mode and 23.1 s
+in cache mode, where Rosetta took 14.1 s in the same bottle. A
+Unity game started from it, through DXMT, plays in both modes: 205 fps at its
+main menu in native mode and 182 in cache mode on 30 November 2026, where
+Rosetta draws 219 to 238 ([Performance](performance.md#a-games-frame-rate-30-november-2026)).
+
+**Counter-Strike 2**, the Windows game, runs under Wine (November 2026). On
+2026-09-26 it loaded D3DMetal and reached its own window, after a `dlopen` of an
+`@rpath` path was resolved against the calling image and a sandbox check made
+from a Wine thread's low stack stopped failing, and then stopped on a fatal
+"Multiple entity classes have the same designer name" error that Rosetta never
+reached; it gets past that now. `OCERZ_EXE_ENV` exists to give `cs2.exe` alone
+its own switches when something in it needs narrowing down.
 
 ## Applications, native mode
 
