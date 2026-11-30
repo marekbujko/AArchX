@@ -35,6 +35,7 @@ typedef struct OcerzJitFaultInfo {
     uint8_t pin_class;
 } OcerzJitFaultInfo;
 
+int ocerz_jit_prof_op(const struct OcerzVM *vm, const void *host_pc, unsigned *op, unsigned *word, unsigned *mem);
 OcerzJit *ocerz_jit_create(struct OcerzVM *vm);
 void ocerz_jit_destroy(OcerzJit *jit);
 int ocerz_jit_step(struct OcerzVM *vm, OcerzCPU *cpu);

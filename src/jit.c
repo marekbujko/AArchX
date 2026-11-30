@@ -28576,6 +28576,34 @@ int ocerz_jit_fault_info(const struct OcerzVM *vm, const void *host_pc,
     return 1;
 }
 
+/* For OCERZ_GUESTPROF: the x86 operation whose translation holds host_pc, how many host words into it the pc is
+   (63 for one of its out-of-line arms), and whether its first memory operand is addressed through a register.
+   Answers 0 in a block's prologue and outside any block. */
+int ocerz_jit_prof_op(const struct OcerzVM *vm, const void *host_pc, unsigned *op, unsigned *word, unsigned *mem)
+{
+    const OcerzJit *jit = vm ? vm->jit : NULL;
+    const uint32_t *pc = (const uint32_t *)host_pc;
+    const JitBlock *b = fault_block(jit, pc);
+    int k = b ? fault_insn_index(b, pc) : -1;
+    if (k < 0 || k >= b->n_insns)
+        return 0;
+    uint32_t off = (uint32_t)(pc - blk_base(b));
+    uint32_t end = k + 1 < b->n_insns ? b->insn_off[k + 1] : b->code_words;
+    *op = blk_insn_op(b, k);
+    *word = off >= b->insn_off[k] && off < end ? (off - b->insn_off[k] > 62 ? 62 : off - b->insn_off[k]) : 63;
+    *mem = 0;
+    const X86Insn *full = blk_insn_full(b, k);
+    for (int o = 0; full && o < full->nops && o < 3; o++) {
+        const X86Operand *m = &full->ops[o];
+        if (m->kind != OCERZ_OPK_MEM)
+            continue;
+        *mem = m->riprel || (m->base == OCERZ_REG_NONE && m->index == OCERZ_REG_NONE) ? 1
+               : m->base == OCERZ_RSP || m->base == OCERZ_RBP ? 2 : 3;
+        break;
+    }
+    return 1;
+}
+
 int ocerz_jit_code_range(struct OcerzVM *vm, const uint32_t **lo, const uint32_t **hi)
 {
     OcerzJit *jit = vm ? vm->jit : NULL;

@@ -436,6 +436,8 @@ static uint32_t g_gh_cnt[GP_SLOTS];
 static uint64_t g_gp_samples, g_gp_jit;
 static uint64_t g_gf_key[GP_SLOTS];
 static uint32_t g_gf_cnt[GP_SLOTS];
+static uint64_t g_go_key[GP_SLOTS];
+static uint32_t g_go_cnt[GP_SLOTS];
 
 static void gp_bump(uint64_t *keys, uint32_t *cnts, uint64_t key, uint32_t w)
 {
@@ -608,6 +610,59 @@ static void gp_report(double secs)
                 ocerz_op_name((unsigned)(f & 0xffff)), kc[f >> 18 & 7], kc[f >> 21 & 7],
                 kc[f >> 24 & 7], (unsigned)(f >> 32 & 0xff), imm);
     }
+    {
+        /* translated time by x86 operation and operand place, then by host word within the costliest ones */
+        static const char *place[4] = { "", " [abs]", " [stack]", " [reg]" };
+        static uint64_t ok[4096];
+        static uint32_t oc[4096];
+        memset(ok, 0, sizeof ok);
+        memset(oc, 0, sizeof oc);
+        uint64_t in_blocks = 0;
+        for (uint32_t i = 0; i < GP_SLOTS; i++) {
+            if (!g_go_key[i])
+                continue;
+            in_blocks += g_go_cnt[i];
+            uint64_t k = g_go_key[i] >> 41 & 1 ? 0xfffff : (g_go_key[i] & 0xffff) | (g_go_key[i] >> 32 & 3) << 16;
+            uint32_t h = (uint32_t)(k * 2654435761u) & 4095;
+            while (ok[h] && ok[h] != k + 1)
+                h = (h + 1) & 4095;
+            ok[h] = k + 1;
+            oc[h] += g_go_cnt[i];
+        }
+        for (int rank = 0; rank < 26 && in_blocks; rank++) {
+            int best = -1;
+            for (int h = 0; h < 4096; h++)
+                if (ok[h] && (best < 0 || oc[h] > oc[best]))
+                    best = h;
+            if (best < 0 || !oc[best])
+                break;
+            uint64_t k = ok[best] - 1;
+            char words[200] = "";
+            int at = 0;
+            for (int pass = 0; pass < 5 && k != 0xfffff; pass++) {
+                uint32_t top = 0, top_word = 0, slot = 0;
+                for (uint32_t i = 0; i < GP_SLOTS; i++)
+                    if (g_go_key[i] && !(g_go_key[i] >> 41 & 1) &&
+                        ((g_go_key[i] & 0xffff) | (g_go_key[i] >> 32 & 3) << 16) == k && g_go_cnt[i] > top) {
+                        top = g_go_cnt[i];
+                        top_word = (uint32_t)(g_go_key[i] >> 16 & 0xff);
+                        slot = i;
+                    }
+                if (!top)
+                    break;
+                at += snprintf(words + at, sizeof words - (size_t)at, " +%u:%.1f%%", top_word,
+                               100.0 * top / (double)total);
+                g_go_cnt[slot] = 0;
+            }
+            fprintf(stderr, "ocerz: GUESTPROF[%d]   op %5.1f%% %s%s  words%s\n", (int)getpid(),
+                    100.0 * oc[best] / (double)total,
+                    k == 0xfffff ? "(block entry)" : ocerz_op_name((unsigned)(k & 0xffff)),
+                    k == 0xfffff ? "" : place[k >> 16 & 3], words);
+            oc[best] = 0;
+        }
+    }
+    memset(g_go_key, 0, sizeof g_go_key);
+    memset(g_go_cnt, 0, sizeof g_go_cnt);
     memset(g_gf_key, 0, sizeof g_gf_key);
     memset(g_gf_cnt, 0, sizeof g_gf_cnt);
     memset(g_gp_key, 0, sizeof g_gp_key);
@@ -684,6 +739,11 @@ static void *guestprof_thread(void *arg)
             if (ocerz_jit_pc_in_arena(vm, pc) && ocerz_jit_fault_info(vm, pc, &fi)) {
                 g_gp_jit += w;
                 gp_bump(g_gp_key, g_gp_cnt, fi.block_rip ? fi.block_rip : 1, w);
+                unsigned op = 0, word = 0, mem = 0;
+                if (ocerz_jit_prof_op(vm, pc, &op, &word, &mem))
+                    gp_bump(g_go_key, g_go_cnt, (1ull << 40) | ((uint64_t)mem << 32) | ((uint64_t)word << 16) | op, w);
+                else
+                    gp_bump(g_go_key, g_go_cnt, 1ull << 41, w);
             } else {
                 gp_bump(g_gp_key, g_gp_cnt, (grip ? grip : 1) | (1ull << 63), w);
                 gp_bump(g_gh_key, g_gh_cnt, (uint64_t)(uintptr_t)pc, w);
