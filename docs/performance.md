@@ -247,6 +247,22 @@ AArchX runs about as many instructions as Rosetta there (41 a call against 38) a
 
 It is off by default, for three reasons. The game of the next section did not gain a frame rate a warm fanless machine can show: its main thread spends 52% of its cycles waiting for instructions, 30% waiting on data and 14% on useful work, and 43%, 36% and 16% with `OCERZ_SPLIT=2`. A split block is not kept in the translation cache, so cache mode is split only with `OCERZ_TCACHE=off`. And the branches of a split block are not profiled, because a block that is translated again alone lands megabytes from its function, and that costs more than the split wins: 46 cycles a call against 31 in the program above.
 
+## Hot functions laid out again: the second tier (off by default)
+
+The split alone did not move the game, because what runs together there is not what was translated together: its main thread spends its time in about 45,000 blocks out of 300,000, spread over an arena of several hundred megabytes. `OCERZ_TIER=1` adds a second translation for what is hot. A thread of the translator looks every two milliseconds at where the busy threads of the program are, and a block it finds one in has the translated blocks of its function retired together and translated again at once, as split blocks whose bodies follow each other, the functions it calls after it. Those bodies go to windows of 64 KB that hold nothing else, so the 7.5 MB of them in that game are a few hundred pages. The second translation keeps the branch directions the first one measured, and is given the registers the first one saw, since in Wine's memory layout a block's address checks are chosen by where its registers point.
+
+A fanless machine cannot hold a game's frame rate still for two minutes (the same build went from 208 to 179 fps between the first and the third minute of a run, and to about 125 once warm, with two thirds of the main thread's cycles on the efficiency cores), so the comparison is made inside one run: the game's processes are stopped for four minutes, 30 seconds are measured after they go on, the second tier is started, and 75 seconds later the same stop and the same 30 seconds follow. Rosetta went through the same two stops with nothing changed between them. The Unity game of the next section at its main menu, native mode, an M5 MacBook Air, 30 November 2026:
+
+| | frames per second | main thread, a frame |
+| --- | --- | --- |
+| Rosetta, its two windows | 251.0 and 252.7 | 11.3 million instructions, 8.2 million cycles, 57% of a core |
+| AArchX, first tier (three runs) | 219.5, 220.3, 220.9 | 16.4 million instructions, 15.1 million cycles |
+| AArchX, second tier (the same three runs) | 239.0, 238.6, 239.9 | 15.9 million instructions, 12.9 million cycles |
+
+That is 8.3% to 8.9% more frames and 14.5% fewer cycles a frame on the main thread, with the instructions a cycle on the performance cores going from 1.18 to 1.37 (Rosetta's are 1.45). Rosetta is still ahead: the graphics card holds it at about 252 fps with its main thread half idle, and AArchX's main thread is busy throughout. What is left is mostly the number of instructions, not how fast they run: 15.9 million a frame against 11.3 million. A memory operand through a register that is neither the stack pointer nor a base the block could settle once costs five arm64 instructions in Wine's layout where Rosetta, which may map the low 4 GB, needs one.
+
+It is off by default because a block of the second tier that ends in a call returns to a jump of one instruction before the code after the call, where the first tier places that code right there: `fib` is 4% slower with it. Things measured and left out: giving the busiest thread the user-interactive class (it moved from 36% to 46% of its cycles on the performance cores of a warm machine, which then ran slower: 137.6 and 139.0 fps), and asking for a callee's first line ahead of a direct call with `prfm plil1keep` (the hint works, halving a call to code out of the cache in a test of 16,384 functions, but a tenth of that game's blocks end in a direct call: 239.9 fps with it).
+
 ## A game's frame rate, 30 November 2026
 
 A Unity game from Steam, the Windows build, run through the Wine that MacNdCheese ships with DXMT, at its main menu with the window in front (the game holds itself to 120 fps in the background, so a window that is not in front measures nothing). Frames are counted from the Metal HUD's log over about two minutes, on an M5 MacBook Air with macOS 27; the same Steam bottle and the same Wine for every row.

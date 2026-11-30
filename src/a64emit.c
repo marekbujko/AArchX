@@ -499,6 +499,27 @@ void a64_rev(A64Buf *b, int sf, int rd, int rn)
     a64_emit32(b, base | ((uint32_t)(rn & 31) << 5) | (uint32_t)(rd & 31));
 }
 
+/*
+ * A conditional branch reaches a megabyte and a test-bit branch 32 KB, and the
+ * encoders keep the low bits of whatever distance they are given.  A block
+ * whose body and other words lie apart (src/jit.c, "hot and cold") can ask for
+ * more: a64_range_bad is set when one did, for the translator to give that
+ * layout up, and a test-bit branch out of reach is first offered to
+ * a64_tbz_island, which may answer with a word in reach that branches on.
+ */
+int a64_range_bad;
+uint32_t *(*a64_tbz_island)(uint32_t *at, uint32_t *target);
+static inline void range19(ptrdiff_t off)
+{
+    if (off < -(ptrdiff_t)(1 << 18) || off > (ptrdiff_t)((1 << 18) - 1))
+        a64_range_bad = 1;
+}
+static inline void range14(ptrdiff_t off)
+{
+    if (off < -(ptrdiff_t)(1 << 13) || off > (ptrdiff_t)((1 << 13) - 1))
+        a64_range_bad = 1;
+}
+
 void a64_b(A64Buf *b, int32_t off_words)
 {
     a64_emit32(b, 0x14000000u | ((uint32_t)off_words & 0x03ffffffu));
@@ -506,21 +527,25 @@ void a64_b(A64Buf *b, int32_t off_words)
 
 void a64_bcond(A64Buf *b, int cond, int32_t off_words)
 {
+    range19(off_words);
     a64_emit32(b, 0x54000000u | (((uint32_t)off_words & 0x7ffff) << 5) | (uint32_t)(cond & 15));
 }
 
 void a64_cbz(A64Buf *b, int sf, int rt, int32_t off_words)
 {
+    range19(off_words);
     a64_emit32(b, 0x34000000u | ((uint32_t)sf << 31) | (((uint32_t)off_words & 0x7ffff) << 5) | (uint32_t)(rt & 31));
 }
 
 void a64_cbnz(A64Buf *b, int sf, int rt, int32_t off_words)
 {
+    range19(off_words);
     a64_emit32(b, 0x35000000u | ((uint32_t)sf << 31) | (((uint32_t)off_words & 0x7ffff) << 5) | (uint32_t)(rt & 31));
 }
 
 void a64_tbz(A64Buf *b, int rt, int bit, int32_t off_words)
 {
+    range14(off_words);
     a64_emit32(b, 0x36000000u | ((uint32_t)(bit & 0x20) << 26) |
                   ((uint32_t)(bit & 31) << 19) |
                   (((uint32_t)off_words & 0x3fff) << 5) |
@@ -529,6 +554,7 @@ void a64_tbz(A64Buf *b, int rt, int bit, int32_t off_words)
 
 void a64_tbnz(A64Buf *b, int rt, int bit, int32_t off_words)
 {
+    range14(off_words);
     a64_emit32(b, 0x37000000u | ((uint32_t)(bit & 0x20) << 26) |
                   ((uint32_t)(bit & 31) << 19) |
                   (((uint32_t)off_words & 0x3fff) << 5) |
@@ -554,24 +580,40 @@ int a64_try_patch_b(uint32_t *at, uint32_t *target)
 void a64_patch_bcond(uint32_t *at, uint32_t *target)
 {
     int32_t off = (int32_t)(target - at);
+    range19(target - at);
     *at = (*at & 0xff00001fu) | (((uint32_t)off & 0x7ffff) << 5);
 }
 
 void a64_patch_cbz(uint32_t *at, uint32_t *target)
 {
     int32_t off = (int32_t)(target - at);
+    range19(target - at);
     *at = (*at & 0xff00001fu) | (((uint32_t)off & 0x7ffff) << 5);
 }
 
 void a64_patch_tbz(uint32_t *at, uint32_t *target)
 {
+    ptrdiff_t far = target - at;
+    if ((far < -(ptrdiff_t)(1 << 13) || far > (ptrdiff_t)((1 << 13) - 1)) && a64_tbz_island) {
+        uint32_t *island = a64_tbz_island(at, target);
+        if (island)
+            target = island;
+    }
     int32_t off = (int32_t)(target - at);
+    range14(target - at);
     *at = (*at & 0xfff8001fu) | (((uint32_t)off & 0x3fff) << 5);
 }
 
 int a64_try_patch_tbz(uint32_t *at, uint32_t *target)
 {
     ptrdiff_t off = target - at;
+    if ((off < -(ptrdiff_t)(1 << 13) || off > (ptrdiff_t)((1 << 13) - 1)) && a64_tbz_island) {
+        uint32_t *island = a64_tbz_island(at, target);
+        if (island) {
+            target = island;
+            off = target - at;
+        }
+    }
     if (off < -(ptrdiff_t)(1 << 13) || off > (ptrdiff_t)((1 << 13) - 1))
         return 0;
     *at = (*at & 0xfff8001fu) | (((uint32_t)(int32_t)off & 0x3fff) << 5);

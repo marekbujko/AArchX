@@ -2056,12 +2056,67 @@ for level in 1 2; do
     split_rerun "$TMP/dsmc_chain_low/dsmc_chain_low" tests/dynamic/smc_chain.out $level
     split_rerun "$TMP/dx87_arith" tests/dynamic/x87_arith.out $level
 done
-said_split=$(env OCERZ_TCACHE=off OCERZ_SPLIT=2 "$OCERZ" -v "$TMP/dind_many" 2>&1 >/dev/null | grep -c "jit: block bodies go to hot windows of .* a function's blocks together")
-said_plain=$(env OCERZ_TCACHE=off "$OCERZ" -v "$TMP/dind_many" 2>&1 >/dev/null | grep -c 'jit: block bodies go to hot windows')
+said_split=$(env -u OCERZ_TIER OCERZ_TCACHE=off OCERZ_SPLIT=2 "$OCERZ" -v "$TMP/dind_many" 2>&1 >/dev/null | grep -c "jit: block bodies go to hot windows of .* a function's blocks together")
+said_plain=$(env -u OCERZ_TIER OCERZ_TCACHE=off "$OCERZ" -v "$TMP/dind_many" 2>&1 >/dev/null | grep -c 'jit: block bodies go to hot windows')
 if [ "$said_split" -eq 1 ] && [ "$said_plain" -eq 0 ]; then
     echo "PASS dind_many_split_said (windows opened with the switch; none without)"; pass=$((pass+1))
 else
     echo "FAIL dind_many_split_said ($said_split lines with OCERZ_SPLIT=2, want 1; $said_plain without, want 0)"; fail=$((fail+1))
+fi
+# The second tier (src/jit.c, "two tiers"): with OCERZ_TIER=1 a thread samples where the guest threads are and a
+# function found hot has its translated blocks retired together and translated again as split blocks whose bodies
+# follow each other; OCERZ_TIER=2 also does that to every block the second time the dispatcher enters it, so that a
+# short program runs second-tier code nearly throughout.  The same programs as for the split run that way, in both
+# layouts, and tier_hot, which works for a second across functions that call each other directly and by pointer,
+# must print Rosetta's sums while the sampler lays its functions out under it, and the log must say it did.
+tier_rerun() {
+    local bin="$1" golden="$2" name
+    name="$(basename "$bin")_tier"
+    if [ ! -x "$bin" ]; then
+        echo "FAIL $name (the earlier case left no program)"; fail=$((fail+1)); return
+    fi
+    export OCERZ_TIER=2
+    run_bounded "$TMP/$name.out" "$TMP/$name.err" "$OCERZ" "$bin"
+    local got_code=$?
+    unset OCERZ_TIER
+    if [ "$got_code" = 0 ] && cmp -s "$TMP/$name.out" "$golden"; then
+        echo "PASS $name"; pass=$((pass+1))
+    else
+        echo "FAIL $name (exit=$got_code; first difference: $(diff "$golden" "$TMP/$name.out" | sed -n 2p))"; fail=$((fail+1))
+    fi
+}
+tier_rerun "$TMP/dind_many" tests/dynamic/ind_many.out
+tier_rerun "$TMP/dind_many_low/dind_many_low" tests/dynamic/ind_many.out
+tier_rerun "$TMP/drep_string" tests/dynamic/rep_string.out
+tier_rerun "$TMP/drep_string_low/drep_string_low" tests/dynamic/rep_string.out
+tier_rerun "$TMP/dnzcv_regen_fault" tests/dynamic/nzcv_regen_fault.out
+tier_rerun "$TMP/dcallret_fault_low/dcallret_fault_low" tests/guest/expect/callret_fault.out
+tier_rerun "$TMP/dfault_link_low/dfault_link_low" tests/guest/expect/fault_link.out
+tier_rerun "$TMP/dsmc_ras_low/dsmc_ras_low" tests/dynamic/smc_ras.out
+tier_rerun "$TMP/dsmc_chain_low/dsmc_chain_low" tests/dynamic/smc_chain.out
+tier_rerun "$TMP/dx87_arith" tests/dynamic/x87_arith.out
+if clang -arch x86_64 -O1 -o "$TMP/dtier_hot" tests/dynamic/tier_hot.c 2>/dev/null &&
+   clang -arch x86_64 -O1 -Itests/guest -o "$TMP/dtier_hot_low" tests/dynamic/tier_hot.c \
+         -Wl,-no_pie -Wl,-pagezero_size,0x1000 -Wl,-image_base,0x200000000 2>/dev/null; then
+    for bin in dtier_hot dtier_hot_low; do
+        run_bounded "$TMP/$bin.plain.out" "$TMP/$bin.plain.err" "$OCERZ" "$TMP/$bin"
+        plain_code=$?
+        export OCERZ_TIER=1 OCERZ_TIER_USEC=500 OCERZ_TIER_LOG=1
+        run_bounded "$TMP/$bin.tier.out" "$TMP/$bin.tier.err" "$OCERZ" "$TMP/$bin"
+        tier_code=$?
+        unset OCERZ_TIER OCERZ_TIER_USEC OCERZ_TIER_LOG
+        laid=$(sed -n 's/.*TIER\[[0-9]*\] end groups=\([0-9]*\) .*/\1/p' "$TMP/$bin.tier.err" | tail -1)
+        said=$(grep -c 'TIER\[' "$TMP/$bin.plain.err")
+        if [ "$plain_code" = 0 ] && [ "$tier_code" = 0 ] && cmp -s "$TMP/$bin.plain.out" tests/dynamic/tier_hot.out &&
+           cmp -s "$TMP/$bin.tier.out" tests/dynamic/tier_hot.out && [ "${laid:-0}" -ge 1 ] && [ "$said" -eq 0 ]; then
+            echo "PASS $bin (the sums with and without the second tier; $laid groups laid out again)"; pass=$((pass+1))
+        else
+            echo "FAIL $bin (exit $plain_code and $tier_code; groups laid out ${laid:-none}, want 1 or more; $said TIER lines without the switch; first difference: $(diff tests/dynamic/tier_hot.out "$TMP/$bin.tier.out" | sed -n 2p))"
+            fail=$((fail+1))
+        fi
+    done
+else
+    echo "FAIL dtier_hot (build)"; fail=$((fail+1))
 fi
 run_low_golden_case dslot_jump_low tests/dynamic/slot_jump.c tests/dynamic/slot_jump.out
 run_low_golden_case dwine_guard_low tests/dynamic/wine_guard.c tests/dynamic/wine_guard.out

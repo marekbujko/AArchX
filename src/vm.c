@@ -364,6 +364,7 @@
 #include <stdlib.h>
 #include <sys/mman.h>
 #include <pthread.h>
+#include <pthread/qos.h>
 #include <sched.h>
 #include <errno.h>
 #include <time.h>
@@ -388,6 +389,7 @@ static pthread_t g_cpu_threads[OCERZ_MAX_CPUS];
 static int g_cpus_n;
 static pthread_mutex_t g_cpus_lock = PTHREAD_MUTEX_INITIALIZER;
 static void guestprof_start(OcerzVM *vm);
+static void tier_start(OcerzVM *vm);
 uint64_t ocerz_exc_trap_rip;
 uint64_t ocerz_cxa_throw_rip;
 static volatile int g_btrace_req;
@@ -426,6 +428,7 @@ static void ocerz_cpu_register(OcerzCPU *cpu)
 
     pthread_mutex_unlock(&g_cpus_lock);
     guestprof_start(cpu->vm);
+    tier_start(cpu->vm);
 }
 
 #define GP_SLOTS (1u << 16)
@@ -803,6 +806,184 @@ static void guestprof_start(OcerzVM *vm)
     pthread_t t;
     if (pthread_create(&t, NULL, guestprof_thread, vm) == 0)
         pthread_detach(t);
+}
+
+/*
+ * The second tier's eyes (src/jit.c, "two tiers").  Every TIER_USEC or so it
+ * reads the host pc of each guest thread that has been busy and hands those
+ * inside translated code to ocerz_jit_tier_feed, which lays a function out
+ * again when a thread is found in its first translation.  Which threads are
+ * busy is asked of the kernel once in TIER_SCAN rounds (thread_info for every
+ * thread costs more than the samples), and only a thread that used a
+ * fiftieth of a core since then is stopped for the few microseconds a
+ * thread_get_state takes.  It goes four times slower once most of what it
+ * sees is in the second tier already, and back when a tenth is not.  It keeps
+ * the cpu registry locked while it samples, as the guest profile does, so a
+ * fork (ocerz_vm_atfork_prepare takes that lock) never finds a thread stopped.
+ */
+#define TIER_USEC 2000
+#define TIER_SCAN 64
+#define TIER_PCS 8
+static void *tier_sampler_main(void *arg)
+{
+    OcerzVM *vm = (OcerzVM *)arg;
+    pthread_setname_np("ocerz-tier");
+    ocerz_internal_thread = "tier sampler";
+    /* with no class of its own its 2 ms sleeps took 140 ms inside a game's process: timers of such a thread wait
+       for others to fire with */
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+    const char *iv = getenv("OCERZ_TIER_USEC");
+    useconds_t base = (useconds_t)(iv ? strtoul(iv, NULL, 0) : TIER_USEC);
+    if (base < 200)
+        base = 200;
+    /* a thread can have several cpus registered (a callback runs on one of its own): each thread is looked at once
+       a round, or the second look finds no time used since the first and calls it idle */
+    static struct { mach_port_t port; uint64_t cpu_us; unsigned round; uint8_t busy; } seen[256];
+    uint64_t seed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) | 1, scan_at = 0;
+    unsigned round = 0, slow = 1;
+    uint64_t fed = 0, cold = 0;
+    const char *dv = getenv("OCERZ_TIER_DELAY"), *lv = getenv("OCERZ_TIER_LOG");
+    int log = lv ? atoi(lv) : 0;
+    uint64_t said_at = 0, said_groups = 0, rounds = 0, empty = 0, outside = 0, idle = 0;
+    if (dv)
+        sleep((unsigned)strtoul(dv, NULL, 0));
+    const char *fv = getenv("OCERZ_TIER_START_FILE");   /* or held back until a file appears: a measured before and after */
+    while (fv && access(fv, F_OK) != 0)
+        usleep(200000);
+    for (;;) {
+        if (log) {
+            uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            if (t - said_at >= 1000000000ull) {
+                uint64_t s[11];
+                struct timeval tv;
+                ocerz_jit_tier_stats(s);
+                gettimeofday(&tv, NULL);
+                if (s[0] != said_groups || !said_at)
+                    fprintf(stderr, "ocerz: TIER[%d] t=%lld.%03d groups=%llu blocks=%llu samples=%llu first_tier=%llu "
+                                    "waits=%llu every=%uus rounds=%llu empty=%llu outside=%llu idle=%llu locked=%llu "
+                                    "whole=%llu guards=%llu hoists=%llu words=%llu x86=%llu\n", (int)getpid(), (long long)tv.tv_sec,
+                            (int)(tv.tv_usec / 1000), (unsigned long long)s[0], (unsigned long long)s[1],
+                            (unsigned long long)s[2], (unsigned long long)s[3], (unsigned long long)s[4],
+                            (unsigned)(base * slow), (unsigned long long)rounds, (unsigned long long)empty,
+                            (unsigned long long)outside, (unsigned long long)idle, (unsigned long long)s[5],
+                            (unsigned long long)s[6], (unsigned long long)s[7], (unsigned long long)s[8],
+                            (unsigned long long)s[9], (unsigned long long)s[10]);
+                said_groups = s[0];
+                said_at = t;
+            }
+        }
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        useconds_t us = base * slow;
+        usleep(us / 2 + (useconds_t)(seed % us));
+        rounds++;
+        const void *pcs[TIER_PCS];
+        int npc = 0;
+        int scan = (++round % TIER_SCAN) == 1;
+        uint64_t now = scan ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
+        pthread_mutex_lock(&g_cpus_lock);
+        for (int i = 0; i < g_cpus_n && npc < TIER_PCS; i++) {
+            if (!g_cpus[i] || g_cpus[i]->vm != vm)
+                continue;
+            mach_port_t port = pthread_mach_thread_np(g_cpu_threads[i]);
+            unsigned slot = (port * 2654435761u) & 255;
+            int probes = 0;
+            while (seen[slot].port && seen[slot].port != port && probes++ < 256)
+                slot = (slot + 1) & 255;
+            if (seen[slot].port != port) {
+                if (seen[slot].port)
+                    continue;
+                seen[slot].port = port;
+                seen[slot].cpu_us = 0;
+                seen[slot].busy = 1;
+                seen[slot].round = 0;
+            }
+            if (seen[slot].round == round)
+                continue;
+            seen[slot].round = round;
+            if (scan) {
+                thread_basic_info_data_t bi;
+                mach_msg_type_number_t bc = THREAD_BASIC_INFO_COUNT;
+                if (thread_info(port, THREAD_BASIC_INFO, (thread_info_t)&bi, &bc) != KERN_SUCCESS) {
+                    seen[slot].busy = 0;
+                    continue;
+                }
+                uint64_t cpu_us = (uint64_t)(bi.user_time.seconds + bi.system_time.seconds) * 1000000u +
+                                  (uint64_t)(bi.user_time.microseconds + bi.system_time.microseconds);
+                uint64_t wall_us = scan_at ? (now - scan_at) / 1000 : 0;
+                seen[slot].busy = !wall_us || (cpu_us - seen[slot].cpu_us) * 50 >= wall_us;
+                seen[slot].cpu_us = cpu_us;
+            }
+            if (!seen[slot].busy) {
+                idle++;
+                continue;
+            }
+            if (thread_suspend(port) != KERN_SUCCESS)
+                continue;
+            arm_thread_state64_t st;
+            mach_msg_type_number_t sc = ARM_THREAD_STATE64_COUNT;
+            kern_return_t kr = thread_get_state(port, ARM_THREAD_STATE64, (thread_state_t)&st, &sc);
+            thread_resume(port);
+            if (kr != KERN_SUCCESS)
+                continue;
+            const void *pc = (const void *)(uintptr_t)arm_thread_state64_get_pc(st);
+            if (ocerz_jit_pc_in_arena(vm, pc))
+                pcs[npc++] = pc;
+            else
+                outside++;
+        }
+        pthread_mutex_unlock(&g_cpus_lock);
+        if (scan)
+            scan_at = now;
+        if (!npc)
+            empty++;
+        if (npc) {
+            fed += (uint64_t)npc;
+            cold += (uint64_t)ocerz_jit_tier_feed(vm, pcs, npc);
+        }
+        if (fed >= 256) {
+            if (cold * 50 < fed)
+                slow = 4;
+            else if (cold * 10 >= fed)
+                slow = 1;
+            fed = cold = 0;
+        }
+    }
+    return NULL;
+}
+
+/* With OCERZ_TIER_LOG the counts are printed once more as the process ends: a program of a second ends between two
+   of the sampler's own lines.  The exit system call comes here itself, since it leaves with _exit. */
+static int g_tier_log;
+void ocerz_tier_final(void)
+{
+    if (!g_tier_log)
+        return;
+    g_tier_log = 0;
+    uint64_t s[11];
+    ocerz_jit_tier_stats(s);
+    fprintf(stderr, "ocerz: TIER[%d] end groups=%llu blocks=%llu samples=%llu first_tier=%llu waits=%llu whole=%llu\n",
+            (int)getpid(), (unsigned long long)s[0], (unsigned long long)s[1], (unsigned long long)s[2],
+            (unsigned long long)s[3], (unsigned long long)s[4], (unsigned long long)s[6]);
+}
+
+static void tier_start(OcerzVM *vm)
+{
+    static int started;
+    if (started || !vm || !ocerz_jit_tier_on())
+        return;
+    started = 1;
+    if (getenv("OCERZ_TIER_LOG")) {
+        g_tier_log = 1;
+        atexit(ocerz_tier_final);
+    }
+    pthread_t t;
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    pthread_create(&t, &at, tier_sampler_main, vm);
+    pthread_attr_destroy(&at);
 }
 
 static void ocerz_cpu_unregister(OcerzCPU *cpu)

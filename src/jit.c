@@ -1046,6 +1046,12 @@ typedef struct JitBlock {
     uint32_t epi_off;                   /* where its common epilogue starts, 0 if none (epi_share) */
     uint16_t epi_w;                     /* that epilogue's words, at the block's end */
     uint8_t epi_shared;                 /* it is one branch to a copy elsewhere: code_words is epi_off + 1 */
+    uint8_t tier;                       /* 2: laid out with its function once it was found hot; 1: tried, left whole (tier_promote) */
+    uint8_t tier_defer;                 /* times its promotion waited for a branch probe */
+    int8_t ftop;                        /* the x87 stack top its translation was given, -1 for none */
+    uint8_t has_ent;                    /* ent[] is what its translation saw */
+    uint16_t ent[16];                   /* the guest registers it was translated with, in megabytes, 0xffff for more:
+                                           what the low-window guards were chosen by (tier_promote translates with them) */
     uint32_t *hot;                      /* a split block's body, in a hot window; NULL for any other block (hot_split) */
     uint32_t hot_w;                     /* that body's words */
     uint32_t cold_w;                    /* its prologue and tail together, the words at code */
@@ -1528,7 +1534,17 @@ static uint32_t *g_stop_patch;
 #define HOT_ROOM 256
 #define HOT_REACH (20u << 10)
 #define HOT_FAR (30u << 10)
+/* The second tier's windows ("two tiers"): 64 KB of bodies and nothing else, so that what a program spends its time in
+   is a few pages, with the cold words of those blocks in the megabyte a conditional branch reaches.  A test-bit
+   branch does not reach that far; it goes by a word after its body (split_island). */
+#define TIER_WINDOW 16384u
+#define TIER_REACH (768u << 10)
+#define TIER_FAR (900u << 10)
 static int g_split, g_split_fail, g_split_ban;
+static int g_tier2;                         /* the translation under way is a hot function's second one (tier_promote) */
+static uint64_t g_tier_whole;               /* such translations that stayed whole */
+static uint64_t g_tier_guards, g_tier_hoists, g_tier_words, g_tier_insns;   /* in second-tier bodies: low-window guards,
+                                               blocks with a hoisted base, host words, x86 instructions */
 static uint32_t *g_split_pro;               /* a split block's prologue, at code_cur, once its body has moved to the window */
 static uint32_t g_split_pro_w;
 /* What a split block's body leaves for its tail: the words an exit runs while nothing is chained to it. */
@@ -1545,8 +1561,22 @@ static ColdExit g_cold_exit[COLD_EXIT_MAX];
 static int g_n_cold_exit;
 static int g_split_hot;                     /* the words being emitted are a split block's body */
 static int g_split_probe;                   /* OCERZ_SPLIT_PROBE: a split block probes its branches as any other does */
-static uint32_t *g_hot_stop;                /* where that body ended */
+static uint32_t *g_hot_stop;                /* where that body ended, and the islands after it */
+static uint32_t *g_hot_body, *g_hot_limit;  /* where it began, and the end of its window */
 static uint32_t *g_cold_at, *g_cold_end;    /* where its cold words go on: after the prologue */
+/* A test-bit branch of the body that cannot reach its target among the cold words goes to a word after the body
+   that can (a64_tbz_island).  The body is complete by then: its branches are aimed while the tail is emitted. */
+static uint32_t *split_island(uint32_t *at, uint32_t *target)
+{
+    if (!g_split || g_split_hot || !g_hot_stop || g_hot_stop >= g_hot_limit || at < g_hot_body || at >= g_hot_stop)
+        return NULL;
+    ptrdiff_t far = target - g_hot_stop;
+    if (g_hot_stop - at > (ptrdiff_t)((1 << 13) - 1) || far < -(ptrdiff_t)(1 << 25) || far > (ptrdiff_t)((1 << 25) - 1))
+        return NULL;
+    *g_hot_stop = 0x14000000u | ((uint32_t)far & 0x03ffffffu);
+    return g_hot_stop++;
+}
+
 /* The rest of what is emitted for this block is cold.  A terminal instruction calls it after its last hot word. */
 static void split_go_cold(A64Buf *b)
 {
@@ -5686,6 +5716,8 @@ static void wine_guard(A64Buf *b, const X86Insn *insn, int addr_reg)
         a64_patch_bcond(ok, a64_label(b));
     }
     a64_subs_reg(b, 1, A64_ZR, addr_reg, WLIM, 0);
+    if (g_tier2)
+        g_tier_guards++;
     if (wine_guard_expects_high(insn) && g_n_garm < GUARD_ARMS_MAX) {
         g_garm[g_n_garm].site = a64_label(b);
         a64_bcond(b, A64_CC, 0);
@@ -19091,8 +19123,10 @@ static uint32_t *emit_body_chain_tail(A64Buf *b, uint64_t target_rip, int poll,
 static void patch_local_adr(uint32_t *at, uint32_t *target, int rd)
 {
     ptrdiff_t off = (char *)target - (char *)at;
-    if (!(off >= -(1 << 20) && off < (1 << 20)))
+    if (!(off >= -(1 << 20) && off < (1 << 20))) {
+        a64_range_bad = 1;
         return;
+    }
     uint32_t imm = (uint32_t)((uint64_t)off & 0x1fffffu);
     *at = 0x10000000u | ((imm & 3u) << 29) |
           (((imm >> 2) & 0x7ffffu) << 5) | (uint32_t)(rd & 31);
@@ -25924,7 +25958,7 @@ static JitBlock *translate_one(OcerzJit *jit, uint64_t rip, int mode32)
     const OcerzTcRecHead *tc_hit = NULL;
     int tc_hit_warm = 0;
     TcPrep *tc_hit_prep = NULL;
-    int tcm = g_place ? OCERZ_TC_OFF : ocerz_tcache_mode();
+    int tcm = g_place || g_tier2 ? OCERZ_TC_OFF : ocerz_tcache_mode();
     g_tc_rec = 0;
     g_tc_bad = 0;
     g_tc_learned = 0;
@@ -26419,20 +26453,26 @@ static JitBlock *translate_one(OcerzJit *jit, uint64_t rip, int mode32)
     g_split_hot = 0;
     g_n_cold_exit = 0;
     g_hot_stop = NULL;
-    int split_try = hot_split_on() && !g_split_ban && !g_place && !mode32 && !jit->stop_requested &&
-                    !(ocerz_tcache_mode() != OCERZ_TC_OFF && tc_usable(jit));
+    /* with the second tier on only its translations are split: one set of windows, in the order they were opened */
+    int split_try = (g_tier2 || (hot_split_on() && !ocerz_jit_tier_on())) && !g_split_ban && !g_place && !mode32 &&
+                    !jit->stop_requested && (g_tier2 || !(ocerz_tcache_mode() != OCERZ_TC_OFF && tc_usable(jit)));
+    uint32_t hot_words = g_tier2 ? TIER_WINDOW : HOT_WINDOW;
+    size_t hot_reach = g_tier2 ? TIER_REACH : HOT_REACH, hot_far = g_tier2 ? TIER_FAR : HOT_FAR;
+    a64_range_bad = 0;
+    a64_tbz_island = split_island;
     g_split_probe = ENV_ON("OCERZ_SPLIT_PROBE");
     if (split_try && (!jit->hot_cur || jit->hot_end - jit->hot_cur < HOT_ROOM ||
-                      (size_t)((uint8_t *)jit->code_cur - (uint8_t *)jit->hot_lo) > HOT_REACH)) {
-        if ((size_t)(jit->code_end - jit->code_cur) > HOT_WINDOW + 8192) {
+                      (size_t)((uint8_t *)jit->code_cur - (uint8_t *)jit->hot_lo) > hot_reach)) {
+        if ((size_t)(jit->code_end - jit->code_cur) > hot_words + 8192) {
             static int said;
             if (!said) {
                 said = 1;
-                OCERZ_LOG("jit: block bodies go to hot windows of %u words, the first at %p%s\n", HOT_WINDOW,
-                          (void *)jit->code_cur, fn_fill_on() ? ", a function's blocks together" : "");
+                OCERZ_LOG("jit: block bodies go to hot windows of %u words, the first at %p%s\n", hot_words,
+                          (void *)jit->code_cur, g_tier2 ? ", those of the functions found hot" :
+                          fn_fill_on() ? ", a function's blocks together" : "");
             }
             jit->hot_lo = jit->hot_cur = jit->code_cur;
-            jit->hot_end = jit->hot_cur + HOT_WINDOW;
+            jit->hot_end = jit->hot_cur + hot_words;
             jit->code_cur = jit->hot_end;
         } else {
             split_try = 0;
@@ -26442,7 +26482,7 @@ static JitBlock *translate_one(OcerzJit *jit, uint64_t rip, int mode32)
     uint32_t *entry = b.p;
     g_push_entry = entry;
     g_tc_entry = entry;
-    g_tc_on = !g_place && (g_tc_rec || ocerz_tcache_mode() == OCERZ_TC_ROUNDTRIP) ? tc_usable(jit) : 0;
+    g_tc_on = !g_place && !g_tier2 && (g_tc_rec || ocerz_tcache_mode() == OCERZ_TC_ROUNDTRIP) ? tc_usable(jit) : 0;
     if (g_tc_on && g_tc_img_hi) {
         a64_reloc_imm = tc_img_imm;
         a64_reloc_lo = g_tc_img_lo;
@@ -26529,6 +26569,8 @@ static JitBlock *translate_one(OcerzJit *jit, uint64_t rip, int mode32)
                 g_split_hot = 1;
                 g_cold_at = jit->code_cur;
                 g_cold_end = jit->code_end;
+                g_hot_body = H;
+                g_hot_limit = jit->hot_end;
             }
         }
         g_body_entry = g_place_pro || g_split ? entry : a64_label(&b);
@@ -27746,6 +27788,8 @@ promo_push_fallthrough:
             a64_emit32(&b, 0); a64_emit32(&b, 0);
             if (b.overflow) break;
             int32_t off = (int32_t)((uint32_t *)cell - g_raslit[i].site);
+            if (off < -(1 << 18) || off > (1 << 18) - 1)
+                a64_range_bad = 1;
             if (g_raslit[i].kind == 2) {
                 a64_emit32(&b, 0); a64_emit32(&b, 0);
                 if (b.overflow) break;
@@ -27893,11 +27937,12 @@ promo_push_fallthrough:
 
     /* A split block whose body did not fit the window, or whose tail is out of a branch's reach, is translated again
        whole.  Its words are left where they are: something may still hold an address among them. */
-    if (g_split && (b.overflow || side_patch_oor || g_split_fail ||
-                    (size_t)((uint8_t *)b.p - (uint8_t *)entry) > HOT_FAR)) {
+    if (g_split && (b.overflow || side_patch_oor || g_split_fail || a64_range_bad ||
+                    (size_t)((uint8_t *)b.p - (uint8_t *)entry) > hot_far)) {
         if (!b.overflow)
             jit->code_cur = b.p;
-        jit->hot_cur = NULL;
+        if (!g_tier2)
+            jit->hot_cur = NULL;
         g_split = 0;
         g_split_pro = NULL;
         g_pin = NULL; g_pin_hold = NULL; g_n_pinned = 0; g_pin_class = 0;
@@ -27982,7 +28027,26 @@ promo_push_fallthrough:
         return blk;
     }
 
+    blk->has_ent = 0;
+    if (g_xlat_cpu) {
+        for (int r = 0; r < 16; r++) {
+            uint64_t mb = g_xlat_cpu->gpr[r] >> 20;
+            blk->ent[r] = (uint16_t)(mb > 0xffff ? 0xffff : mb);
+        }
+        blk->has_ent = 1;
+    }
+    blk->tier = g_tier2 ? (g_split ? 2 : 1) : 0;
+    if (g_tier2 && !g_split)
+        g_tier_whole++;
+    if (g_tier2 && g_split) {
+        g_tier_words += (uint64_t)(g_hot_stop - entry);
+        g_tier_insns += (uint64_t)n;
+        if (g_llh_n > 0)
+            g_tier_hoists++;
+    }
+    blk->ftop = (int8_t)g_x87_btop;
     if (g_split) {
+        hot_stop = g_hot_stop;
         sys_icache_invalidate(entry, (size_t)((hot_stop - entry) * 4));
         sys_icache_invalidate(g_split_pro, (size_t)((b.p - g_split_pro) * 4));
         jit->code_cur = b.p;
@@ -31466,6 +31530,264 @@ static void fn_fill(OcerzJit *jit, const JitBlock *first)
     g_plain_mem = pm;
 }
 
+/*
+ * ---- two tiers ----
+ * The split pays only when the bodies that run together lie together, and a
+ * block translated when it first runs has whatever was translated before it
+ * for a neighbour: a game's main thread spent its time in 45,000 blocks out of
+ * 300,000, across an arena of hundreds of megabytes.  So a block is translated
+ * as it always was, whole, with its branch probes, and a thread of the VM
+ * (tier_sampler_main in vm.c) looks every few milliseconds at where the busy
+ * guest threads are.  A block it finds a thread in is hot by the only measure
+ * that matters, time, and tier_promote lays its function out again: the blocks
+ * reached from it and reaching it through anything but a call (tier_function),
+ * among those already translated, within TIER_SPAN bytes of it and TIER_FN at
+ * most, then the functions those call, TIER_GROUP blocks in all, are retired
+ * together and translated again at once, each function lowest address first,
+ * as split blocks whose bodies follow each other (g_tier2).  What ran once and
+ * never again is never sampled and stays where it is.
+ *
+ * Their windows are TIER_WINDOW words of bodies and nothing else, 64 KB, with
+ * the cold words of those blocks behind them in the megabyte a conditional
+ * branch reaches: what the program spends its time in is then a few hundred
+ * pages.  A test-bit branch reaches 32 KB and goes by a word after its body
+ * (split_island); a branch of any kind that still cannot reach is noticed by
+ * the encoders (a64_range_bad) and the block stays whole, marked tried.  With
+ * the tier on, a block of the first tier is not split whatever OCERZ_SPLIT
+ * says, so the bodies in the windows are in the order they were made, which
+ * is what finds one by an address (jit->hci).
+ *
+ * The second translation has the branch verdicts of the first (the flip table
+ * is by address) and takes no probes; a promotion waits, TIER_WAITS samples at
+ * most, while a block of the function still counts a branch.  It is given the
+ * x87 top the first was given (JitBlock.ftop), the memory mode a block of
+ * that address gets now, and the registers the first saw, to the megabyte
+ * (JitBlock.ent): in the Wine layout a block's guards are chosen by where its
+ * registers point when it is translated, and one translated with none tests
+ * every access, which was 20% more instructions a frame in that game.  It is
+ * neither looked up in the translation cache nor kept in it: the next run of
+ * the program starts from the first tier's records and finds its own hot
+ * functions.  The sampler takes the JIT lock only when it is free and nobody
+ * waits for it.
+ *
+ * Measured in that game, between two rests of four minutes in one run: 220
+ * frames a second to 239, and 14.5% fewer cycles a frame on its main thread.
+ * OCERZ_TIER=1 turns it on; it is off by default while a block that ends in a
+ * call returns to a jump before the code after it (fib is 4% slower).
+ * OCERZ_TIER=2 also lays a block out again the second time the dispatcher
+ * enters it, for tests.  OCERZ_TIER_LOG=1 prints the counts once a second
+ * with the time and at exit, 2 every promotion as well; OCERZ_TIER_DELAY and
+ * OCERZ_TIER_START_FILE hold the sampler back, so that one run shows a
+ * program before and after.
+ */
+#define TIER_GROUP 64                       /* blocks laid out in one promotion */
+#define TIER_FN 32                          /* of them, one function's at most */
+#define TIER_SPAN 4096u
+#define TIER_WAITS 3
+static int tier_edge_calls(const JitBlock *b, int e);
+static uint64_t g_tier_fed, g_tier_cold, g_tier_groups, g_tier_blocks, g_tier_waited, g_tier_busy;
+int ocerz_jit_tier_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("OCERZ_TIER"); on = e && atoi(e) >= 1; }
+    return on;
+}
+/* OCERZ_TIER=2, for tests: every block is also laid out again the second time the dispatcher enters it, whatever a
+   sample says, so a program of a second runs second-tier code nearly throughout. */
+static int tier_stress(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("OCERZ_TIER"); on = e && atoi(e) >= 2; }
+    return on;
+}
+
+static int tier_live(const OcerzJit *jit, const JitBlock *b)
+{
+    return b && b->code && b->live_idx < jit->n_live && jit->live[b->live_idx] == b;
+}
+
+/* c joins the group as a block of the function that began at grp[from], if it is one a second translation is for */
+static int tier_take(const OcerzJit *jit, JitBlock **grp, int *n, int from, JitBlock *c)
+{
+    const JitBlock *first = grp[from];
+    if (!tier_live(jit, c) || c->tier || blk_mode32(c) || c->pin_class != 3 || c->n_insns <= 0 || *n >= TIER_GROUP ||
+        *n - from >= TIER_FN || ((c->key ^ grp[0]->key) & JIT_KEY_PLAIN))
+        return 0;
+    uint64_t a = blk_rip(c), f = blk_rip(first);
+    if ((a > f ? a - f : f - a) > TIER_SPAN)
+        return 0;
+    for (int i = 0; i < *n; i++)
+        if (grp[i] == c)
+            return 0;
+    grp[(*n)++] = c;
+    return 1;
+}
+
+/* The blocks of one function, from the one at grp[from] on: what it reaches and what reaches it, but for calls. */
+static void tier_function(const OcerzJit *jit, JitBlock **grp, int *n, int from)
+{
+    for (int i = from; i < *n; i++) {
+        JitBlock *b = grp[i];
+        for (int e = 0; e < b->n_edges; e++)
+            if (!tier_edge_calls(b, e))
+                tier_take(jit, grp, n, from, cache_lookup_k((OcerzJit *)jit, blk_tkey(b, b->edges[e].target_rip)));
+        for (uint32_t q = 0; q < b->n_preds; q++) {
+            JitBlock *p = b->preds[q].pb;
+            if (tier_live(jit, p) && !tier_edge_calls(p, b->preds[q].e))
+                tier_take(jit, grp, n, from, p);
+        }
+    }
+    for (int i = from + 1; i < *n; i++)
+        for (int j = i; j > from && blk_rip(grp[j - 1]) > blk_rip(grp[j]); j--) {
+            JitBlock *t = grp[j];
+            grp[j] = grp[j - 1];
+            grp[j - 1] = t;
+        }
+}
+
+/* The edge of b is the call its last instruction makes: where it goes is another function. */
+static int tier_edge_calls(const JitBlock *b, int e)
+{
+    int last = b->n_insns - 1;
+    if (last < 0 || e >= b->n_edges || blk_insn_op(b, last) != OCERZ_OP_CALL || b->edges[e].side)
+        return 0;
+    return b->edges[e].target_rip != blk_insn_rip(b, last) + blk_insn_len(b, last);
+}
+
+static int tier_promote(struct OcerzVM *vm, OcerzJit *jit, JitBlock *x)
+{
+    JitBlock *grp[TIER_GROUP];
+    int n = 0;
+    grp[n++] = x;
+    tier_function(jit, grp, &n, 0);
+    for (int i = 0; i < n; i++)
+        for (int e = 0; e < grp[i]->n_edges; e++)
+            if (grp[i]->edges[e].probing == 1 && x->tier_defer < TIER_WAITS) {
+                x->tier_defer++;
+                g_tier_waited++;
+                return 0;
+            }
+    /*
+     * The functions it calls come after it, then theirs, while there is room: a caller and what it calls are then
+     * on the same pages, where laid out as they were sampled each would be wherever its turn came.  A callee still
+     * counting a branch is left for its own turn.  OCERZ_TIER_CALLS=0 lays out the one function.
+     */
+    static int calls = -1;
+    if (calls < 0) { const char *e = getenv("OCERZ_TIER_CALLS"); calls = e ? atoi(e) : 1; }
+    for (int i = 0; calls && i < n && n < TIER_GROUP; i++) {
+        JitBlock *b = grp[i];
+        for (int e = 0; e < b->n_edges && n < TIER_GROUP; e++) {
+            if (!tier_edge_calls(b, e))
+                continue;
+            JitBlock *c = cache_lookup_k(jit, blk_tkey(b, b->edges[e].target_rip));
+            int probing = 0;
+            for (int k = 0; c && k < c->n_edges; k++)
+                probing |= c->edges[k].probing == 1;
+            int at = n;
+            if (!c || probing || !tier_live(jit, c) || c->tier || blk_mode32(c) || c->pin_class != 3 ||
+                c->n_insns <= 0 || ((c->key ^ x->key) & JIT_KEY_PLAIN))
+                continue;
+            int dup = 0;
+            for (int k = 0; k < n; k++)
+                dup |= grp[k] == c;
+            if (dup)
+                continue;
+            grp[n++] = c;
+            tier_function(jit, grp, &n, at);
+        }
+    }
+    uint64_t rips[TIER_GROUP];
+    int8_t tops[TIER_GROUP];
+    uint8_t has[TIER_GROUP];
+    static uint16_t ents[TIER_GROUP][16];
+    static OcerzCPU seen_cpu;
+    for (int i = 0; i < n; i++) {
+        rips[i] = blk_rip(grp[i]);
+        tops[i] = grp[i]->ftop;
+        has[i] = grp[i]->has_ent;
+        memcpy(ents[i], grp[i]->ent, sizeof ents[i]);
+    }
+    for (int i = 0; i < n; i++)
+        flip_retire_locked(vm, jit, grp[i]);
+    int pm = g_plain_mem, made = 0;
+    g_tier2 = 1;
+    for (int i = 0; i < n && !jit->stop_requested && !jit_space_low(jit); i++) {
+        if (!ocerz_addr_readable(rips[i]) || !ocerz_addr_readable(rips[i] + 14))
+            continue;
+        g_plain_mem = jit_plain_now(jit) || ocerz_dyldapi_memfn(rips[i]);
+        for (int r = 0; r < 16; r++)
+            seen_cpu.gpr[r] = (uint64_t)ents[i][r] << 20;
+        g_xlat_cpu = has[i] ? &seen_cpu : NULL;
+        g_xlat_ftop = tops[i];
+        if (translate(jit, rips[i], 0))
+            made++;
+    }
+    g_tier2 = 0;
+    g_xlat_cpu = NULL;
+    g_xlat_ftop = -1;
+    g_plain_mem = pm;
+    g_tier_groups++;
+    g_tier_blocks += (uint64_t)made;
+    static int log = -1;
+    if (log < 0) { const char *e = getenv("OCERZ_TIER_LOG"); log = e ? atoi(e) : 0; }
+    if (log >= 2)
+        fprintf(stderr, "ocerz: TIER[%d] %#llx: %d blocks from %#llx laid out again, %d made (%llu groups, %llu blocks, "
+                        "%llu samples, %llu in the first tier, %llu waits)\n", (int)getpid(),
+                (unsigned long long)blk_rip(x), n, (unsigned long long)rips[0], made,
+                (unsigned long long)g_tier_groups, (unsigned long long)g_tier_blocks, (unsigned long long)g_tier_fed,
+                (unsigned long long)g_tier_cold, (unsigned long long)g_tier_waited);
+    return 1;
+}
+
+/* groups laid out, blocks made, samples, samples in the first tier, promotions that waited for a probe, rounds the
+   JIT lock was not to be had, blocks that stayed whole */
+void ocerz_jit_tier_stats(uint64_t out[11])
+{
+    out[7] = g_tier_guards;
+    out[8] = g_tier_hoists;
+    out[9] = g_tier_words;
+    out[10] = g_tier_insns;
+    out[0] = g_tier_groups;
+    out[1] = g_tier_blocks;
+    out[2] = g_tier_fed;
+    out[3] = g_tier_cold;
+    out[4] = g_tier_waited;
+    out[5] = g_tier_busy;
+    out[6] = g_tier_whole;
+}
+
+/* Where n busy guest threads were just now.  Returns how many of those places were first-tier code. */
+int ocerz_jit_tier_feed(struct OcerzVM *vm, const void *const *pcs, int n)
+{
+    OcerzJit *jit = vm ? vm->jit : NULL;
+    if (!jit || n <= 0 || g_sr)
+        return 0;
+    if (__atomic_load_n(&g_jl_waiting, __ATOMIC_RELAXED) || __atomic_load_n(&g_flush_req, __ATOMIC_SEQ_CST) ||
+        !jl_try_acquire()) {
+        g_tier_busy++;
+        return 0;
+    }
+    int cold = 0, did = 0;
+    for (int i = 0; i < n && !__atomic_load_n(&g_jl_waiting, __ATOMIC_RELAXED); i++) {
+        const JitBlock *at = fault_block(jit, (const uint32_t *)pcs[i]);
+        g_tier_fed++;
+        if (!at)
+            continue;
+        JitBlock *x = cache_lookup_k(jit, at->key);
+        if (!tier_live(jit, x) || x->tier || blk_mode32(x) || x->pin_class != 3 || x->n_insns <= 0)
+            continue;
+        cold++;
+        g_tier_cold++;
+        if (jit->stop_requested || jit_space_low(jit) || __atomic_load_n(&g_flush_want, __ATOMIC_RELAXED))
+            continue;
+        did += tier_promote(vm, jit, x);
+    }
+    jl_release();
+    if (did)
+        ocerz_vm_purge_jit_ras(vm);
+    return cold;
+}
+
 static int aot_in(const uint64_t (*rng)[2], int nrng, uint64_t a)
 {
     for (int i = 0; i < nrng; i++)
@@ -31687,6 +32009,21 @@ int ocerz_jit_step(struct OcerzVM *vm, OcerzCPU *cpu)
     }
     uint64_t gen = __atomic_load_n(&g_flush_gen, __ATOMIC_SEQ_CST);
     JitBlock *b = cache_lookup(jit, cpu->rip, cpu->mode32);
+    if (b && __builtin_expect(tier_stress(), 0) && !b->tier && !cpu->mode32 && b->pin_class == 3 && b->code &&
+        !g_sr && ++b->tier_defer == 2) {
+        int did = 0;
+        jl_lock_step(cpu->rip);
+        JitBlock *x = cache_lookup(jit, cpu->rip, cpu->mode32);
+        if (x && !x->tier && tier_live(jit, x) && x->pin_class == 3 && x->n_insns > 0 && !jit->stop_requested &&
+            !jit_space_low(jit)) {
+            x->tier_defer = TIER_WAITS;
+            did = tier_promote(vm, jit, x);
+        }
+        jl_unlock_step();
+        if (did)
+            ocerz_vm_purge_jit_ras(vm);
+        b = cache_lookup(jit, cpu->rip, cpu->mode32);
+    }
     if (!b && __builtin_expect(jit_space_low(jit) || __atomic_load_n(&g_flush_want, __ATOMIC_RELAXED), 0) &&
         jit_flush(vm, jit))
         return OCERZ_STEP_OK;

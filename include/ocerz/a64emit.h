@@ -133,6 +133,9 @@ void a64_patch_bcond(uint32_t *at, uint32_t *target);
 void a64_patch_cbz(uint32_t *at, uint32_t *target);
 void a64_patch_tbz(uint32_t *at, uint32_t *target);
 int a64_try_patch_tbz(uint32_t *at, uint32_t *target);
+/* a short branch was asked to reach further than it can; a word in reach of a test-bit branch that goes on to target */
+extern int a64_range_bad;
+extern uint32_t *(*a64_tbz_island)(uint32_t *at, uint32_t *target);
 void a64_ret(A64Buf *b);
 void a64_br(A64Buf *b, int rn);
 void a64_blr(A64Buf *b, int rn);
