@@ -2002,6 +2002,27 @@ run_low_golden_case dret_flags_seam_low tests/dynamic/ret_flags_seam.c tests/dyn
 run_low_golden_case dshufps_self_low tests/dynamic/shufps_self.c tests/dynamic/shufps_self.out
 run_low_golden_case dcmp_mem_setcc_low tests/dynamic/cmp_mem_setcc.c tests/dynamic/cmp_mem_setcc.out
 run_low_golden_case dleaf_low_low tests/dynamic/leaf_low.c tests/dynamic/leaf_low.out
+# An indirect transfer whose site cache misses goes on in words every such site shares (src/jit.c, ind_slow) and looks
+# the target up in a table every site shares (ind_wide) before it probes the block table.  ind_many makes 1.2 million
+# calls through one pointer table to 2,048 functions, each ending in a jump table and a third of them in a tail call
+# by pointer, so nearly every transfer misses its 32 entries; a wrong entry in the shared table calls the wrong
+# function and the sums differ from Rosetta's.  It runs both ways with each switch, in the Wine layout too, and -v
+# must say the shared words were kept (and must not with OCERZ_NO_IND_SHARE=1).
+run_golden_case dind_many tests/dynamic/ind_many.c tests/dynamic/ind_many.out
+export OCERZ_NO_IND_SHARE=1
+run_golden_case dind_many_noshare tests/dynamic/ind_many.c tests/dynamic/ind_many.out
+unset OCERZ_NO_IND_SHARE
+export OCERZ_NO_IND_WIDE=1
+run_golden_case dind_many_nowide tests/dynamic/ind_many.c tests/dynamic/ind_many.out
+unset OCERZ_NO_IND_WIDE
+run_low_golden_case dind_many_low tests/dynamic/ind_many.c tests/dynamic/ind_many.out
+kept=$(env OCERZ_TCACHE=off "$OCERZ" -v "$TMP/dind_many" 2>&1 >/dev/null | grep -c 'jit: the slow path of an indirect \(call\|jump\) is kept at ')
+kept_off=$(env OCERZ_TCACHE=off OCERZ_NO_IND_SHARE=1 "$OCERZ" -v "$TMP/dind_many" 2>&1 >/dev/null | grep -c 'jit: the slow path of an indirect ')
+if [ "$kept" -ge 2 ] && [ "$kept_off" -eq 0 ]; then
+    echo "PASS dind_many_shared (kept for calls and for jumps; none with the switch)"; pass=$((pass+1))
+else
+    echo "FAIL dind_many_shared ($kept kept lines, want one for calls and one for jumps; $kept_off with OCERZ_NO_IND_SHARE=1, want 0)"; fail=$((fail+1))
+fi
 run_low_golden_case dslot_jump_low tests/dynamic/slot_jump.c tests/dynamic/slot_jump.out
 run_low_golden_case dwine_guard_low tests/dynamic/wine_guard.c tests/dynamic/wine_guard.out
 run_low_golden_case dlowstack_disp_low tests/dynamic/lowstack_disp.c tests/dynamic/lowstack_disp.out

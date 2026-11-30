@@ -1149,6 +1149,8 @@ struct OcerzJit {
     int invmap_full;
     struct EpiShare *epi_share;         /* common epilogues other blocks branch to (epi_share_find) */
     int n_epi_share, cap_epi_share;
+    uint32_t *ind_slow[2];              /* the slow path of an indirect jump and of an indirect call (g_ind_slow_new) */
+    uint64_t *ind_wide[2];              /* every site's second cache, for jumps and for calls (emit_ind_wide_slot) */
 };
 
 /* the memory model a translation made now follows: the thread's under the single runner, else the process's */
@@ -19645,15 +19647,17 @@ static int emit_call_ret(A64Buf *b, const X86Insn *insn, uint32_t **exit_sites,
             } else {
                 ras_stale[nst] = a64_label(b); a64_tbnz(b, JT0, 0, 0); nst++;
             }
-            emit_xmm_pin_spill_all(b);
-            emit_spill_pinned(b);
-            a64_mov_reg(b, 1, 0, 19);
-            a64_mov_reg(b, 1, 1, 20);
-            emit_frame_sp_reset(b);
-            emit_pin_epilogue_restore(b);
-            a64_ldp_post(b, 19, 20, 31, 16);
-            a64_ldp_post(b, 29, 30, 31, 16);
-            a64_br(b, JT0);
+            if (!(g_pin_class == 3 && fast3 && ras_body_only())) {
+                emit_xmm_pin_spill_all(b);
+                emit_spill_pinned(b);
+                a64_mov_reg(b, 1, 0, 19);
+                a64_mov_reg(b, 1, 1, 20);
+                emit_frame_sp_reset(b);
+                emit_pin_epilogue_restore(b);
+                a64_ldp_post(b, 19, 20, 31, 16);
+                a64_ldp_post(b, 29, 30, 31, 16);
+                a64_br(b, JT0);
+            }
 
             uint32_t *null_pop = NULL;
             if (ocerz_perfstat > 0) {
@@ -19845,6 +19849,56 @@ static void emit_psc_col(A64Buf *b, int rd, int rs, int call)
 
 static uint32_t **g_ind_call_cont;
 static uint32_t *g_ind_call_tocont;
+/*
+ * ---- the slow path of an indirect transfer, shared ----
+ * A ret, an indirect jmp and an indirect call each look their target up in the site's own cache first, a dozen
+ * words.  What followed a miss was ninety more in every one of them: the probe of the block table, the cache's
+ * refill, the way out to a block of another pinning class and the way out to the dispatcher.  A ret is in every
+ * function, so in a program of twenty thousand small functions those words were more than half of all the code
+ * emitted, 32 MB for 1.5 MB of x86, and the processor waited at each function's first instruction for code that
+ * no cache held: 2.4 times Rosetta's time, where a tight loop takes less than Rosetta's.  The first block that
+ * needs them keeps them, ending in an epilogue of their own so that they refer to nothing of that block's, and
+ * later blocks within a branch of it emit `b` to that copy with the target in JT1, the site's cache entry in JT2
+ * and, for a call, where its blr is in x16.  As with the epilogues (epi_share), the copy lives until a flush,
+ * which forgets it.  A copy in the shared words is not a stop site, so it reads the interrupt word before it
+ * goes on.  Blocks kept in the translation cache and 32-bit ones keep their own.  OCERZ_NO_IND_SHARE=1 goes back.
+ */
+static uint32_t *g_ind_slow_new[2];
+static int ind_share_on(void)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("OCERZ_NO_IND_SHARE") ? 0 : 1;
+    return on;
+}
+/*
+ * A site's cache has 32 entries, and a site with more targets than that, a loop calling one method on every object
+ * of a scene, misses it nearly every time; the probe behind it reads a bucket of an 8 MB table and then the block,
+ * two lines no cache holds, and the indirect branch cannot resolve until both arrive.  Before that probe the shared
+ * words now read one entry of a table of 65536 that every site of the kind shares, 1 MB that stays in the second-
+ * level cache, and write it when the probe finds a block.  An entry is a site's entry exactly, target ^ column tag
+ * and the block's body, so a retire that bumps the column forgets it here too; its index has the target's column
+ * in its low five bits, so two targets that meet in a slot share a tag and cannot be taken for each other, and
+ * above them bits 7 to 17 of the target folded with bits 16 to 26, which tells apart functions megabytes apart.  The
+ * pair is read and written with ldp and stp at a 16-byte boundary, as a site's is.  A flush clears both tables.
+ * Twenty thousand functions called through one pointer table: 2.46 times Rosetta's time before.
+ * OCERZ_NO_IND_WIDE=1 goes back.
+ */
+#define IND_WIDE_BITS 16
+static int ind_wide_on(void)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("OCERZ_NO_IND_WIDE") ? 0 : 1;
+    return on;
+}
+static void emit_ind_wide_slot(A64Buf *b, int rd, int target, int call, const uint64_t *table)
+{
+    emit_psc_col(b, JTT, target, call);
+    a64_emit32(b, 0xca400000u | ((uint32_t)(target & 31) << 16) | (9u << 10) | ((uint32_t)(target & 31) << 5) | (uint32_t)JTU);
+    a64_ubfx(b, 1, JTU, JTU, 7, IND_WIDE_BITS - 5);
+    a64_orr_reg(b, 1, JTT, JTT, JTU, 5);
+    a64_mov_imm64(b, rd, (uint64_t)(uintptr_t)table);
+    a64_add_reg(b, 1, rd, rd, JTT, 4);
+}
 static int g_ind_treg = JT1;
 /* Set for one emit_indirect_tail whose target register holds a 32-bit block's key. */
 static int g_ind_m32;
@@ -19911,6 +19965,99 @@ static void emit_indirect_tail(A64Buf *b, uint32_t **epi_sites, int *n_epi)
         a64_b(b, 0);
         (*n_epi)++;
         a64_patch_bcond(psc_miss, a64_label(b));
+        int call = g_ind_call_cont != NULL;
+        if (g_pin_class == 3 && !m32 && !g_xlat_kbit && !g_tc_on && xmm_global_enabled() && ind_share_on() &&
+            (!call || to_blr) && !(g_dbg_ind_src && ENV_ON("OCERZ_WILDLOG"))) {
+            uint32_t *shared = g_xlat_jit->ind_slow[call];
+            ptrdiff_t reach = shared ? shared - b->p : 0;
+            int near = shared && reach > -(ptrdiff_t)(1 << 24) && reach < (ptrdiff_t)(1 << 24);
+            if (near || !g_place_pro) {
+                if (treg != JT1) a64_mov_reg(b, 1, JT1, treg);
+                if (call) {
+                    uint32_t *here = a64_label(b);
+                    a64_emit32(b, 0x10000000u | (((uint32_t)(to_blr - here) & 0x7ffffu) << 5) | 16u);
+                }
+                if (near) {
+                    uint32_t *here = a64_label(b);
+                    a64_b(b, (int32_t)(shared - here));
+                    return;
+                }
+                g_ind_slow_new[call] = a64_label(b);
+                emit_psc_col(b, JT0, JT1, call);
+                a64_add_reg(b, 1, JT0, 19, JT0, 3);
+                a64_ldar(b, 8, JT0, JT0);
+                a64_str(b, 8, JT1, 20, RIP_OFF);
+                uint32_t *wide_miss[2] = { NULL, NULL };
+                uint64_t *wide = ind_wide_on() ? g_xlat_jit->ind_wide[call] : NULL;
+                if (wide) {
+                    emit_ind_wide_slot(b, JTA, JT1, call, wide);
+                    a64_ldp_off(b, JTU, JTF, JTA, 0);
+                    a64_eor_reg(b, 1, JTT, JT1, JT0, 0);
+                    a64_subs_reg(b, 1, A64_ZR, JTU, JTT, 0);
+                    wide_miss[0] = a64_label(b); a64_bcond(b, A64_NE, 0);
+                    wide_miss[1] = a64_label(b); a64_cbz(b, 1, JTF, 0);
+                    a64_ldr(b, 4, JTU, 20, INT_OFF);
+                    uint32_t *stopped = a64_label(b); a64_cbnz(b, 0, JTU, 0);
+                    a64_stp_off(b, JTT, JTF, JT2, 0);
+                    a64_mov_reg(b, 1, JT0, JTF);
+                    a64_br(b, call ? 16 : JT0);
+                    a64_patch_bcond(wide_miss[0], a64_label(b));
+                    a64_patch_cbz(wide_miss[1], a64_label(b));
+                    wide_miss[0] = stopped;
+                }
+                a64_lsr_imm(b, 1, JTT, JT1, 33);
+                a64_eor_reg(b, 1, JTT, JTT, JT1, 0);
+                a64_mov_imm64(b, JTU, 0xff51afd7ed558ccdull);
+                a64_mul(b, 1, JTT, JTT, JTU);
+                a64_lsr_imm(b, 1, JTU, JTT, 29);
+                a64_eor_reg(b, 1, JTT, JTT, JTU, 0);
+                a64_mov_imm64(b, JTU, JIT_HASH_MASK);
+                a64_and_reg(b, 1, JTT, JTT, JTU, 0);
+                a64_mov_imm64(b, JTA, (uint64_t)(uintptr_t)g_xlat_jit->buckets);
+                a64_ldr_regoff(b, 8, JTF, JTA, JTT, 1);
+                uint32_t *fail[5];
+                int n_fail = 0;
+                uint32_t *probe = a64_label(b);
+                fail[n_fail++] = a64_label(b); a64_cbz(b, 1, JTF, 0);
+                a64_ldr(b, 8, JTU, JTF, (uint32_t)offsetof(JitBlock, key));
+                a64_sub_reg(b, 1, JTU, JTU, JT1, 0);
+                uint32_t *hit = a64_label(b); a64_cbz(b, 1, JTU, 0);
+                a64_ldr(b, 8, JTF, JTF, (uint32_t)offsetof(JitBlock, hnext));
+                { uint32_t *here = a64_label(b); a64_b(b, (int32_t)(probe - here)); }
+                a64_patch_cbz(hit, a64_label(b));
+                a64_ldr(b, 1, JTU, JTF, (uint32_t)offsetof(JitBlock, pin_class));
+                a64_sub_imm(b, 0, JTU, JTU, 3);
+                uint32_t *other = a64_label(b); a64_cbnz(b, 0, JTU, 0);
+                a64_ldr(b, 8, JTA, JTF, (uint32_t)offsetof(JitBlock, body_code));
+                fail[n_fail++] = a64_label(b); a64_cbz(b, 1, JTA, 0);
+                a64_ldr(b, 4, JTU, 20, INT_OFF);
+                fail[n_fail++] = a64_label(b); a64_cbnz(b, 0, JTU, 0);
+                a64_eor_reg(b, 1, JT0, JT1, JT0, 0);
+                a64_stp_off(b, JT0, JTA, JT2, 0);
+                if (wide) {
+                    emit_ind_wide_slot(b, JTU, JT1, call, wide);
+                    a64_stp_off(b, JT0, JTA, JTU, 0);
+                }
+                a64_mov_reg(b, 1, JT0, JTA);
+                a64_br(b, call ? 16 : JT0);
+                a64_patch_cbz(other, a64_label(b));
+                a64_ldr(b, 8, JT0, JTF, (uint32_t)offsetof(JitBlock, code));
+                fail[n_fail++] = a64_label(b); a64_cbz(b, 1, JT0, 0);
+                emit_indirect_leave_br(b, JT0);
+                for (int k = 0; k < n_fail; k++)
+                    a64_patch_cbz(fail[k], a64_label(b));
+                if (wide_miss[0]) a64_patch_cbz(wide_miss[0], a64_label(b));
+                a64_mov_imm64(b, 0, OCERZ_STEP_OK);
+                emit_xmm_pin_spill_all(b);
+                emit_spill_pinned(b);
+                emit_frame_sp_reset(b);
+                emit_pin_epilogue_restore(b);
+                a64_ldp_post(b, 19, 20, 31, 16);
+                a64_ldp_post(b, 29, 30, 31, 16);
+                a64_ret(b);
+                return;
+            }
+        }
         emit_psc_col(b, JT0, treg, g_ind_call_cont != NULL);
         a64_add_reg(b, 1, JT0, 19, JT0, 3);
         a64_ldar(b, 8, JT0, JT0);
@@ -25815,6 +25962,7 @@ static JitBlock *translate_one(OcerzJit *jit, uint64_t rip, int mode32)
     g_keep_n = g_keep ? n : 0;
     g_cur_blk = blk;
     g_no_compact = 0;
+    g_ind_slow_new[0] = g_ind_slow_new[1] = NULL;
 
     for (int g = 0; g < 16; g++)
         blk->guest_in_host[g] = -1;
@@ -27490,6 +27638,13 @@ promo_push_fallthrough:
     }
 
     if (!b.overflow) {
+        for (int k = 0; k < 2; k++)
+            if (g_ind_slow_new[k] && !g_place_pro) {
+                if (!jit->ind_slow[k])
+                    OCERZ_LOG("jit: the slow path of an indirect %s is kept at %p for the blocks after it\n",
+                              k ? "call" : "jump", (void *)g_ind_slow_new[k]);
+                jit->ind_slow[k] = g_ind_slow_new[k];
+            }
         for (int i = 0; i < n_exits; i++)
             a64_patch_cbz(exit_sites[i], exit_label);
         for (int i = 0; i < n_epi; i++)
@@ -28454,6 +28609,11 @@ OcerzJit *ocerz_jit_create(struct OcerzVM *vm)
     jit->vm = vm;
     jit->plain_mem = !vm->jit_ordered_required &&
         (vm->jit_plain_mem || getenv("OCERZ_PLAIN_MEM") != NULL);
+    for (int k = 0; k < 2; k++)
+        if (posix_memalign((void **)&jit->ind_wide[k], 16384, (size_t)16 << IND_WIDE_BITS) == 0)
+            memset(jit->ind_wide[k], 0, (size_t)16 << IND_WIDE_BITS);
+        else
+            jit->ind_wide[k] = NULL;
     /* under hardware TSO the ordered translations cost what plain ones do, and the single runner has nothing to win */
     if (jit->plain_mem && ocerz_mode == OCERZ_MODE_CACHE && !ocerz_low_base && !m32_active &&
         ENV_ON("OCERZ_SINGLE_RUNNER") && !__atomic_load_n(&ocerz_hwtso_on, __ATOMIC_ACQUIRE)) {
@@ -30771,6 +30931,10 @@ static void jit_arena_reset_locked(OcerzJit *jit)
     memset(jit->veneer_used, 0, sizeof jit->veneer_used);
     code_index_reset_locked(jit);
     epi_share_reset(jit);
+    jit->ind_slow[0] = jit->ind_slow[1] = NULL;
+    for (int k = 0; k < 2; k++)
+        if (jit->ind_wide[k])
+            memset(jit->ind_wide[k], 0, (size_t)16 << IND_WIDE_BITS);
     jit->code_cur = jit->code_start;
     jit->code_full = 0;
 }

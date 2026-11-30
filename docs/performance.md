@@ -209,6 +209,21 @@ address, which orders as well as the acquire and is no faster.
   checks. Clearing and restoring the floating-point control bit around every
   crossing would cost about as much as the crossing itself.
 
+## A program of many small functions
+
+The kernels above are tight loops, which keep a few blocks hot. A program whose time is spread over thousands of small functions behaves differently, and a game engine's main thread is one. A generated benchmark calls a number of small functions through one pointer table in a scattered order, each doing a little arithmetic, one table access and up to two further calls. Paired differences against Rosetta, native mode, an M5, 30 November 2026:
+
+| functions | AArchX / Rosetta | instructions per call, AArchX / Rosetta |
+| --- | --- | --- |
+| 500 | 1.03x | 119 / 103 |
+| 2,000 | 1.43x | |
+| 5,000 | 1.6x | 129 / 99 |
+| 20,000 | 1.75x in steady state | 133 / 97 |
+
+So the translation is about as long as Rosetta's and at 500 functions takes fewer cycles; what falls behind as the program grows is the caches. For the first half minute at 20,000 functions AArchX is also still re-translating about 10,000 blocks every three seconds, each of which bumps a tag of the per-site caches, so a short run measures that and not the steady state. Measured and ruled out as the cause: the amount of code emitted, the distance between blocks (1.6 KB of unused words added to every block cost 5%), the branch-direction counters, the placing of a call's continuation after it, and trips to the dispatcher.
+
+Two changes came out of it. An indirect jump, an indirect call and a `ret` each carried ninety words for the case their own cache misses, and a `ret` fifty more that nothing could reach; a program of 20,000 functions was 32 MB of code for 1.5 MB of x86. The unreachable words are gone and the others are one copy the blocks near it branch to, 18 MB (`OCERZ_NO_IND_SHARE=1`). And a site with more targets than its 32 entries now reads one entry of a 65,536-entry table all sites share before it probes the block table, whose two lines no cache holds (`OCERZ_NO_IND_WIDE=1`): 10% less time at 5,000 functions. In a Unity game under Wine in native mode the main thread went from 14.7 million cycles a frame to between 12.0 and 12.8 million with both; Rosetta's takes about 10.6 million there.
+
 ## String and memory routines in place
 
 `strlen`, `strnlen`, `strcmp`, `strncmp`, `memcmp`, `bcmp`, `strchr`, `memchr`, `memcpy`, `memmove` and `memset` are called constantly and do very little. `src/leaf.s` holds arm64 versions of them under a private contract: arguments are read from the host registers that hold `rdi`, `rsi` and `rdx`, the result is left in the one that holds `rax`, and nothing else the translation depends on is touched, so translated code reaches one with a single direct branch and spills nothing. In cache mode a block that starts at the exported entry of one of Apple's x86 routines gets that call ahead of its first instruction, with the translation of the x86 code following for the cases the routine declines; a fault inside a routine is never reported from there, the handler makes the routine decline and the x86 code takes the same fault, so a handler sees exactly what it would have seen. `memmove` declines overlapping moves, the one case where doing part of the work and then all of it is not the same as doing it once. `OCERZ_NO_LEAF_INPLACE=1` turns the routines off. In native mode the same routines replace a bridged call; see [Native mode in depth](native-mode.md#what-a-crossing-costs).
