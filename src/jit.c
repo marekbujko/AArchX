@@ -1162,6 +1162,7 @@ struct OcerzJit {
     JitCodeIndex *ci;
     JitCodeIndex *hci;                  /* split blocks by where their bodies are, which is the order they were made in */
     uint32_t *hot_lo, *hot_cur, *hot_end;   /* the hot window bodies go into now, and where its cold words began */
+    uint32_t *hot_isl;                      /* its islands, from hot_isl to hot_end: they are taken from the top down */
     uint32_t *dispatch_stub;
     uint32_t *dispatch_stub32;
     uint32_t *dispatch_stub_p, *dispatch_stub32_p;   /* the single runner's plain blocks' */
@@ -1534,10 +1535,12 @@ static uint32_t *g_stop_patch;
 #define HOT_ROOM 256
 #define HOT_REACH (20u << 10)
 #define HOT_FAR (30u << 10)
-/* The second tier's windows ("two tiers"): 64 KB of bodies and nothing else, so that what a program spends its time in
+/* The second tier's windows ("two tiers"): 32 KB of bodies and nothing else, so that what a program spends its time in
    is a few pages, with the cold words of those blocks in the megabyte a conditional branch reaches.  A test-bit
-   branch does not reach that far; it goes by a word after its body (split_island). */
-#define TIER_WINDOW 16384u
+   branch does not reach that far; it goes by a word at the top of its window (split_island), which is why a window
+   is no larger than such a branch reaches: the bodies then follow each other with nothing between them, and a
+   body that ends in a branch to the one after it needs no branch (seam_nop). */
+#define TIER_WINDOW 8192u
 #define TIER_REACH (768u << 10)
 #define TIER_FAR (900u << 10)
 static int g_split, g_split_fail, g_split_ban;
@@ -1561,20 +1564,25 @@ static ColdExit g_cold_exit[COLD_EXIT_MAX];
 static int g_n_cold_exit;
 static int g_split_hot;                     /* the words being emitted are a split block's body */
 static int g_split_probe;                   /* OCERZ_SPLIT_PROBE: a split block probes its branches as any other does */
-static uint32_t *g_hot_stop;                /* where that body ended, and the islands after it */
-static uint32_t *g_hot_body, *g_hot_limit;  /* where it began, and the end of its window */
+static uint32_t *g_hot_stop;                /* where that body ended */
+static uint32_t *g_hot_body;                /* where it began */
+static uint32_t *g_isl_floor, *g_isl_was;   /* the lowest island of its window now, and before this block */
 static uint32_t *g_cold_at, *g_cold_end;    /* where its cold words go on: after the prologue */
-/* A test-bit branch of the body that cannot reach its target among the cold words goes to a word after the body
-   that can (a64_tbz_island).  The body is complete by then: its branches are aimed while the tail is emitted. */
+/* A test-bit branch of the body that cannot reach its target among the cold words goes to a word at the top of
+   its window that can (a64_tbz_island).  The body is complete by then: its branches are aimed while the tail is
+   emitted, and the islands come down towards it. */
 static uint32_t *split_island(uint32_t *at, uint32_t *target)
 {
-    if (!g_split || g_split_hot || !g_hot_stop || g_hot_stop >= g_hot_limit || at < g_hot_body || at >= g_hot_stop)
+    if (!g_split || g_split_hot || !g_hot_stop || !g_isl_floor || g_isl_floor - 1 < g_hot_stop || at < g_hot_body ||
+        at >= g_hot_stop)
         return NULL;
-    ptrdiff_t far = target - g_hot_stop;
-    if (g_hot_stop - at > (ptrdiff_t)((1 << 13) - 1) || far < -(ptrdiff_t)(1 << 25) || far > (ptrdiff_t)((1 << 25) - 1))
+    uint32_t *island = g_isl_floor - 1;
+    ptrdiff_t far = target - island;
+    if (island - at > (ptrdiff_t)((1 << 13) - 1) || far < -(ptrdiff_t)(1 << 25) || far > (ptrdiff_t)((1 << 25) - 1))
         return NULL;
-    *g_hot_stop = 0x14000000u | ((uint32_t)far & 0x03ffffffu);
-    return g_hot_stop++;
+    *island = 0x14000000u | ((uint32_t)far & 0x03ffffffu);
+    g_isl_floor = island;
+    return island;
 }
 
 /* The rest of what is emitted for this block is cold.  A terminal instruction calls it after its last hot word. */
@@ -21531,6 +21539,22 @@ static uint32_t *veneer_make(OcerzJit *jit, const uint32_t *site, const void *ds
     return v;
 }
 
+/*
+ * A branch chained to the word after it is a nop (seam_nop): the bodies of a
+ * function's blocks follow each other in a window, and the one a call returns
+ * to, or a jump goes to, is very often the next.  The return then lands on a
+ * word that does nothing instead of one that branches, which is what the
+ * first tier's placed continuation has over a split block and was 4% of fib.
+ * The word stays the edge's: retiring the body after it puts the fallback
+ * branch back, as for any chain (branch_word_target reads a nop as a branch
+ * to the next word).  OCERZ_NO_SEAM=1 keeps the branch and the run-off word.
+ */
+static int seam_on(void)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("OCERZ_NO_SEAM") ? 0 : 1;
+    return on;
+}
 static void chain_activate(uint32_t *patch_b, void *dst)
 {
     if (!patch_b || !dst)
@@ -21540,6 +21564,27 @@ static void chain_activate(uint32_t *patch_b, void *dst)
         return;
     if (__atomic_load_n(&g_flush_req, __ATOMIC_SEQ_CST))
         return;
+    uint32_t now = *patch_b;
+    if (now == A64_NOP || ((uint32_t *)dst == patch_b + 1 && (now & 0xfc000000u) == 0x14000000u && seam_on())) {
+        /* a nop is a branch to the next word: to anywhere else it is a branch again, patched below */
+        uint32_t nw = (uint32_t *)dst == patch_b + 1 && seam_on() ? A64_NOP : 0x14000000u;
+        if (g_chain_batching) {
+            *patch_b = nw;
+        } else {
+            jit_wx(0);
+            *patch_b = nw;
+            jit_wx(1);
+        }
+        if (nw == A64_NOP) {
+            if (g_chain_batching && g_chain_npatched < CHAIN_BATCH_MAX)
+                g_chain_patched[g_chain_npatched++] = patch_b;
+            else
+                sys_icache_invalidate(patch_b, 4);
+            if (ocerz_perfstat > 0)
+                ps_chain_ok++;
+            return;
+        }
+    }
     int ok;
     int veneered = 0;
     /* OCERZ_FORCE_VENEER=1 chains everything through a veneer, as only far targets are: for tests. */
@@ -26461,7 +26506,7 @@ static JitBlock *translate_one(OcerzJit *jit, uint64_t rip, int mode32)
     a64_range_bad = 0;
     a64_tbz_island = split_island;
     g_split_probe = ENV_ON("OCERZ_SPLIT_PROBE");
-    if (split_try && (!jit->hot_cur || jit->hot_end - jit->hot_cur < HOT_ROOM ||
+    if (split_try && (!jit->hot_cur || jit->hot_isl - jit->hot_cur < HOT_ROOM ||
                       (size_t)((uint8_t *)jit->code_cur - (uint8_t *)jit->hot_lo) > hot_reach)) {
         if ((size_t)(jit->code_end - jit->code_cur) > hot_words + 8192) {
             static int said;
@@ -26473,6 +26518,7 @@ static JitBlock *translate_one(OcerzJit *jit, uint64_t rip, int mode32)
             }
             jit->hot_lo = jit->hot_cur = jit->code_cur;
             jit->hot_end = jit->hot_cur + hot_words;
+            jit->hot_isl = jit->hot_end;
             jit->code_cur = jit->hot_end;
         } else {
             split_try = 0;
@@ -26561,7 +26607,7 @@ static JitBlock *translate_one(OcerzJit *jit, uint64_t rip, int mode32)
                 jit->code_cur = b.p;
                 b.start = H;
                 b.p = H;
-                b.end = jit->hot_end;
+                b.end = jit->hot_isl;
                 entry = H;
                 g_push_entry = H;
                 g_tc_entry = H;
@@ -26570,7 +26616,7 @@ static JitBlock *translate_one(OcerzJit *jit, uint64_t rip, int mode32)
                 g_cold_at = jit->code_cur;
                 g_cold_end = jit->code_end;
                 g_hot_body = H;
-                g_hot_limit = jit->hot_end;
+                g_isl_floor = g_isl_was = jit->hot_isl;
             }
         }
         g_body_entry = g_place_pro || g_split ? entry : a64_label(&b);
@@ -27557,9 +27603,30 @@ promo_push_fallthrough:
         }
     }
 
-    /* a body that runs off its end goes to the epilogue, which is now emitted last */
-    epi_sites[n_epi++] = a64_label(&b);
-    a64_b(&b, 0);
+    /* a body that runs off its end goes to the epilogue, which is now emitted last.  A split block's body that
+       ends in a branch nothing in it jumps past needs no such word, and without it the body that follows begins
+       right after that branch (seam_nop). */
+    int run_off = 1;
+    if (g_split_hot && !b.overflow && b.p > g_hot_body && seam_on()) {
+        uint32_t last = b.p[-1];
+        if ((last & 0xfc000000u) == 0x14000000u || last == 0xd65f03c0u || (last & 0xfffffc1fu) == 0xd61f0000u) {
+            run_off = 0;
+            for (const uint32_t *w = g_hot_body; w < b.p && !run_off; w++) {
+                const uint32_t *t = NULL;
+                if ((*w & 0x7c000000u) == 0x14000000u)
+                    t = w + ((int32_t)(*w << 6) >> 6);
+                else if ((*w & 0xff000010u) == 0x54000000u || (*w & 0x7e000000u) == 0x34000000u)
+                    t = w + ((int32_t)(((*w >> 5) & 0x7ffffu) << 13) >> 13);
+                else if ((*w & 0x7e000000u) == 0x36000000u)
+                    t = w + ((int32_t)(((*w >> 5) & 0x3fffu) << 18) >> 18);
+                run_off = t == b.p;
+            }
+        }
+    }
+    if (run_off) {
+        epi_sites[n_epi++] = a64_label(&b);
+        a64_b(&b, 0);
+    }
     uint32_t *hot_stop = NULL;
     if (g_split) {
         if (jit->code_cur != g_split_pro + g_split_pro_w)
@@ -28047,6 +28114,9 @@ promo_push_fallthrough:
     blk->ftop = (int8_t)g_x87_btop;
     if (g_split) {
         hot_stop = g_hot_stop;
+        if (g_isl_floor != g_isl_was)
+            sys_icache_invalidate(g_isl_floor, (size_t)((g_isl_was - g_isl_floor) * 4));
+        jit->hot_isl = g_isl_floor;
         sys_icache_invalidate(entry, (size_t)((hot_stop - entry) * 4));
         sys_icache_invalidate(g_split_pro, (size_t)((b.p - g_split_pro) * 4));
         jit->code_cur = b.p;
@@ -29412,6 +29482,8 @@ static int churn_blacklisted(uint64_t rip)
 static uint32_t *branch_word_target(uint32_t *site, uint32_t w)
 {
     int64_t off;
+    if (w == A64_NOP)   /* a branch chained to the word after it (seam_nop) */
+        return site + 1;
     /* b, and bl: a chained direct call is a bl into its callee */
     if ((w & 0x7C000000u) == 0x14000000u) {
         off = ((int64_t)(int32_t)(w << 6) >> 6) * 4;
@@ -31257,7 +31329,7 @@ static void code_index_reset_locked(OcerzJit *jit)
         hnext->count = 0;
         __atomic_store_n(&jit->hci, hnext, __ATOMIC_RELEASE);
     }
-    jit->hot_lo = jit->hot_cur = jit->hot_end = NULL;
+    jit->hot_lo = jit->hot_cur = jit->hot_end = jit->hot_isl = NULL;
 }
 
 static void jit_arena_reset_locked(OcerzJit *jit)
