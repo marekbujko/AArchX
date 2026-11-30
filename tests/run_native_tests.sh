@@ -16104,6 +16104,75 @@ EOC
     record "$name" "$reason" "the version is the arm64 build's and the guest is told it is translated"
 }
 
+# A Wine process keeps its low 4 GB elsewhere, and a crossing made from inside a translated block was left to the
+# plain layout: in Wine's every call into a Mac library left its block and came back through the dispatcher, 47 ns
+# for getpid where the block's own call takes 19.  The fixture is linked the way Wine's loader is (a one-page page
+# zero and an image at 8 GB), which is what gives a process that layout, and OCERZ_BRIDGESTAT counts the two ways in.
+case_native_low_fastcall() {
+    local name=native_low_fastcall reason="" d="$TMP/native_low_fastcall" rc mode inside trapped
+    rm -rf "$d"; mkdir -p "$d"
+    if [ "$X86_CLANG" -ne 1 ]; then
+        echo "SKIP $name (no x86_64 clang toolchain)"
+        return
+    fi
+    cat > "$d/low.c" <<'EOC'
+#include <CoreFoundation/CoreFoundation.h>
+#include <ctype.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
+#include <stdio.h>
+int main(void) {
+    int (*volatile upper)(int) = toupper;
+    CFStringRef text = CFStringCreateWithCString(NULL, "a string long enough not to be a tagged pointer at all", kCFStringEncodingUTF8);
+    SEL length = sel_registerName("length");
+    unsigned long (*send)(id, SEL) = (unsigned long (*)(id, SEL))objc_msgSend;
+    unsigned long letters = 0, lengths = 0;
+    for (long i = 0; i < 200000; i++) {
+        letters += (unsigned long)upper('a' + (int)(i % 26));
+        lengths += send((id)text, length) + (unsigned long)(i & 1);
+    }
+    printf("%lu %lu\n", letters, lengths);
+    return 0;
+}
+EOC
+    if ! clang -arch x86_64 -O1 -fno-stack-protector -o "$d/low" "$d/low.c" -framework CoreFoundation -lobjc \
+            -Wl,-no_pie -Wl,-pagezero_size,0x1000 -Wl,-image_base,0x200000000 >"$d/cc.log" 2>&1; then
+        record "$name" "the x86_64 fixture did not link the way Wine's loader is: $(grep -m1 error "$d/cc.log" | cut -c1-160)"
+        return
+    fi
+    if ! clang -arch arm64 -O1 -o "$d/low.arm64" "$d/low.c" -framework CoreFoundation -lobjc >"$d/cc.arm64.log" 2>&1; then
+        record "$name" "the arm64 build, the oracle, did not compile: $(grep -m1 error "$d/cc.arm64.log" | cut -c1-160)"
+        return
+    fi
+    run_bounded "$d/arm64.out" "$d/arm64.err" "$d/low.arm64"
+    for mode in on off; do
+        if [ "$mode" = on ]; then
+            run_bounded "$d/$mode.out" "$d/$mode.err" env OCERZ_NO_CACHE_HOLDER=1 OCERZ_BRIDGESTAT=1 "$OCERZ" -v -native "$d/low"
+        else
+            run_bounded "$d/$mode.out" "$d/$mode.err" env OCERZ_NO_CACHE_HOLDER=1 OCERZ_BRIDGESTAT=1 OCERZ_NO_LOW_BRIDGE_FASTCALL=1 "$OCERZ" -v -native "$d/low"
+        fi
+        rc=$?
+        [ -n "$reason" ] && continue
+        reason="$(native_run_reason "$rc" "$d/$mode.out" "$d/$mode.err")"
+        inside=$(sed -n 's/.*stubs entered from inside a translated block: \([0-9]*\), by the trap: \([0-9]*\).*/\1/p' "$d/$mode.err" | tail -1)
+        trapped=$(sed -n 's/.*stubs entered from inside a translated block: \([0-9]*\), by the trap: \([0-9]*\).*/\2/p' "$d/$mode.err" | tail -1)
+        if [ -n "$reason" ]; then
+            reason="fast call $mode: $reason"
+        elif ! grep -q "low shadow window" "$d/$mode.err"; then
+            reason="fast call $mode: the fixture did not get Wine's layout, so the case proves nothing"
+        elif ! cmp -s "$d/$mode.out" "$d/arm64.out"; then
+            reason="fast call $mode printed '$(cat "$d/$mode.out")', the arm64 build '$(cat "$d/arm64.out")'"
+        elif [ -z "$inside" ] || [ -z "$trapped" ]; then
+            reason="fast call $mode: no OCERZ_BRIDGESTAT line about the two ways in"
+        elif [ "$mode" = on ] && { [ "$inside" -lt 400000 ] || [ "$trapped" -gt 1000 ]; }; then
+            reason="in Wine's layout $inside crossings were made from inside a block and $trapped by the trap; want all 400000 from inside"
+        elif [ "$mode" = off ] && [ "$trapped" -lt 400000 ]; then
+            reason="with OCERZ_NO_LOW_BRIDGE_FASTCALL=1 only $trapped crossings trapped, so the count cannot tell the two apart"
+        fi
+    done
+    record "$name" "$reason" "400000 crossings from inside the block in Wine's layout, and the trap with the switch"
+}
+
 case_native_unbound() {
     local name=native_unbound rc reason="" src="$TMP/unbound.c" bin="$TMP/unbound"
     local out="$TMP/native_unbound.out" err="$TMP/native_unbound.err"
@@ -16811,6 +16880,7 @@ case_empty_mode
 case_native_static
 case_native_libpcap
 case_native_rosetta
+case_native_low_fastcall
 case_native_unbound
 case_native_float
 case_native_classic_bind

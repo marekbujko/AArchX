@@ -20421,13 +20421,19 @@ static void emit_bridge_fastcall(A64Buf *b, const X86Insn *insns, int i,
         xin = xout = 0xffff;
     static int no_blret = -1;
     if (no_blret < 0) no_blret = getenv("OCERZ_NO_BLRET") ? 1 : 0;
+    /* The same stack the call and ret forms ask for, the Wine layout's included (stack_fast): the crossing itself
+       reads the guest's stack through the cpu, and what the block does around it is a call's and a ret's. */
+    static int low_off = -1;
+    if (low_off < 0) low_off = getenv("OCERZ_NO_LOW_BRIDGE_FASTCALL") ? 1 : 0;
     int fast3 = g_pin_class == 3 && pin_slot(OCERZ_RSP) >= 0 && stack_plain_access_ok() &&
-                jgb_usable() && !stack_guard_needed();
+                (stack_guard_needed() ? !low_off && low_stack_fast() : jgb_usable());
     if (!fast3 || !ras_body_only() || !host_ras_enabled() || no_blret)
         return;
 
     uint64_t leaf_limit = 0;
     const void *leaf = leaf_layout_ok() ? ocerz_vdylib_leaf(id, &leaf_limit) : NULL;
+    /* The slot is read where the host has it: its guest address plus the base, or its place in the Wine layout. */
+    const uint64_t host_slot = (uint64_t)(uintptr_t)ocerz_g2h(slot);
 
     l0_flush_all(b);
     if (leaf) {
@@ -20438,7 +20444,7 @@ static void emit_bridge_fastcall(A64Buf *b, const X86Insn *insns, int i,
         uint32_t *leaf_out[3];
         uint8_t leaf_out_cb[3] = { 0, 0, 0 };
         int n_leaf_out = 0;
-        a64_mov_imm64(b, JT1, slot + ocerz_guest_base);
+        a64_mov_imm64(b, JT1, host_slot);
         a64_ldr(b, 8, JT1, JT1, 0);
         a64_mov_imm64(b, JT2, trap);
         a64_subs_reg(b, 1, A64_ZR, JT1, JT2, 0);
@@ -20455,7 +20461,7 @@ static void emit_bridge_fastcall(A64Buf *b, const X86Insn *insns, int i,
             else a64_patch_bcond(leaf_out[k], a64_label(b));
         }
     }
-    a64_mov_imm64(b, JT1, slot + ocerz_guest_base);
+    a64_mov_imm64(b, JT1, host_slot);
     a64_ldr(b, 8, JT1, JT1, 0);
     a64_mov_imm64(b, JT2, trap);
     a64_subs_reg(b, 1, A64_ZR, JT1, JT2, 0);

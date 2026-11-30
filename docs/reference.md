@@ -209,6 +209,7 @@ bug is in what that switch controls.
 | `OCERZ_LIVE_SCAN=1` | search the whole list of live blocks for one being retired whose index does not point back at it |
 | `OCERZ_NO_MOVFUSE=1` | do not fold a `mov` into a following shift |
 | `OCERZ_NO_BRIDGE_FASTCALL=1` | in native mode, reach every bridged call through the trap and the dispatcher instead of calling it from inside the translated block |
+| `OCERZ_NO_LOW_BRIDGE_FASTCALL=1` | the same, but only in a Wine process's memory layout, where the call from inside the block is newer |
 | `OCERZ_NO_CHEAP_CALLBACK=1` | when native code calls guest code, clear the host signal mask on every call and save it with the recovery point, as 0.8 did (three system calls a callback), instead of only on a thread's outermost guest call |
 | `OCERZ_NO_OBJC_SEND_CACHE=1` | in native mode, decide every objc_msgSend in full (implementation, signature, selector checks) instead of reusing what the thread decided for the same class, selector and implementation |
 | `OCERZ_NO_COMPACT=1` | keep every block's decoded instructions after translation |
@@ -221,7 +222,7 @@ bug is in what that switch controls.
 
 | Variable | Effect |
 | --- | --- |
-| `OCERZ_BRIDGESTAT=1` | print how many times each bridged function was called, at exit |
+| `OCERZ_BRIDGESTAT=1` | print how many times each bridged function was called, at exit, and how many of the calls were made from inside a translated block and how many through the trap |
 | `OCERZ_BRIDGELOG=1` | name every bridged call as it happens, with the guest's return address and first argument |
 | `OCERZ_NO_NATIVE_CHILDREN=1` | run the system tools a guest starts under AArchX as well; by default one that has an arm64 slice and is not a shell or launcher runs as itself |
 | `OCERZ_NO_TSD_DTORS=1` | do not run the destructors of the guest's thread-specific data keys at thread exit |

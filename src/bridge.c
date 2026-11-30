@@ -4556,6 +4556,10 @@ void ocerz_bridge_report(void)
 
     fprintf(stderr, "ocerz: BRIDGESTAT[%d] crossings=%llu over %d of %d bridged export(s)\n",
             (int)getpid(), (unsigned long long)total, used, declared);
+    uint64_t in_block = 0, trapped = 0;
+    ocerz_vdylib_ways(&in_block, &trapped);
+    fprintf(stderr, "ocerz: BRIDGESTAT[%d] stubs entered from inside a translated block: %llu, by the trap: %llu\n",
+            (int)getpid(), (unsigned long long)in_block, (unsigned long long)trapped);
     for (int i = 0; rows && i < used; i++)
         fprintf(stderr, "ocerz: BRIDGESTAT[%d]   #%2d %-26s %14llu  %6.2f%%\n",
                 (int)getpid(), i + 1, rows[i]->sym, (unsigned long long)rows[i]->calls,

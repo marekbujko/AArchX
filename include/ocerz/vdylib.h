@@ -120,6 +120,8 @@ uint8_t *ocerz_vdylib_image_with(const char *install_name, OcerzVdylibHostSym ho
 int ocerz_vdylib_export_name(uint64_t id, const char **lib_out, const char **sym_out);
 int ocerz_vdylib_dispatch(struct OcerzVM *vm, OcerzCPU *cpu);
 int ocerz_vdylib_fastcall(struct OcerzVM *vm, OcerzCPU *cpu);
+/* For OCERZ_BRIDGESTAT: the crossings made from inside a translated block, and those the trap made. */
+void ocerz_vdylib_ways(uint64_t *in_block, uint64_t *trapped);
 int ocerz_vdylib_xmm_contract(uint64_t id, uint16_t *in, uint16_t *out);
 int ocerz_vdylib_trap_only(uint64_t id);
 const void *ocerz_vdylib_leaf(uint64_t id, uint64_t *rdx_limit);

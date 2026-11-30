@@ -1444,13 +1444,25 @@ static inline void vd_errno_leave(const OcerzCPU *cpu)
         ocerz_st(cpu->gs_base + OCERZ_ERRNO_SLOT, 4, (uint32_t)errno);
 }
 
+/* The two ways into a crossing, counted for OCERZ_BRIDGESTAT only: from inside a translated block, and by the trap. */
+static int g_vd_counting;
+static _Atomic uint64_t g_vd_in_block, g_vd_trapped;
+
+void ocerz_vdylib_ways(uint64_t *in_block, uint64_t *trapped)
+{
+    *in_block = atomic_load(&g_vd_in_block);
+    *trapped = atomic_load(&g_vd_trapped);
+}
+
 static inline __attribute__((always_inline)) int vd_dispatch(struct OcerzVM *vm, OcerzCPU *cpu)
 {
     static int hooked = -1;
     if (hooked < 0) {
         hooked = 0;
-        if (getenv("OCERZ_BRIDGESTAT"))
+        if (getenv("OCERZ_BRIDGESTAT")) {
+            g_vd_counting = 1;
             atexit(ocerz_bridge_report);
+        }
     }
 
     uint64_t id = cpu->gpr[OCERZ_R11] & 0xffffffffull;
@@ -1497,6 +1509,8 @@ static inline __attribute__((always_inline)) int vd_dispatch(struct OcerzVM *vm,
 
 int ocerz_vdylib_dispatch(struct OcerzVM *vm, OcerzCPU *cpu)
 {
+    if (g_vd_counting)
+        atomic_fetch_add(&g_vd_trapped, 1);
     return vd_dispatch(vm, cpu);
 }
 
@@ -1572,6 +1586,8 @@ int ocerz_vdylib_trap_only(uint64_t id)
 
 int ocerz_vdylib_fastcall(struct OcerzVM *vm, OcerzCPU *cpu)
 {
+    if (g_vd_counting)
+        atomic_fetch_add(&g_vd_in_block, 1);
     uint64_t epoch = ocerz_jit_retire_epoch();
     uint64_t rsp0 = cpu->gpr[OCERZ_RSP];
     cpu->rip = OCERZ_DYLDAPI_LO + OCERZ_BRIDGE_OFF;
