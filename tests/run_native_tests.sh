@@ -16173,6 +16173,48 @@ EOC
     record "$name" "$reason" "400000 crossings from inside the block in Wine's layout, and the trap with the switch"
 }
 
+# The string and memory routines of src/leaf.s in the same layout.  A crossing there hands native code a pointer
+# below 12 GB moved by the low window's base, and a fault inside it cannot be resumed: memcpy onto a read-only page
+# ended the process (BRIDGE-FAULT) where a Mac delivers SIGBUS, and every strlen crossed, 8.3 times Rosetta's time on
+# short strings.  The routines are now called in place with their pointers translated, as cache mode's are, and a
+# fault inside one reaches the guest's handler at the stub with the guest's own rdi and rsi.  tests/dynamic/leaf_low.c
+# places its buffers on both sides of 12 GB and in the top strip and makes that read-only store; the golden is
+# Rosetta's, and -v must name each routine as answered in place.
+case_native_leaf_low() {
+    local name=native_leaf_low reason="" d="$TMP/native_leaf_low" rc sym missing="" off
+    rm -rf "$d"; mkdir -p "$d"
+    if [ "$X86_CLANG" -ne 1 ]; then
+        echo "SKIP $name (no x86_64 clang toolchain)"
+        return
+    fi
+    if ! clang -arch x86_64 -O2 -Itests/guest -o "$d/leaf_low" tests/dynamic/leaf_low.c \
+            -Wl,-no_pie -Wl,-pagezero_size,0x1000 -Wl,-image_base,0x200000000 >"$d/cc.log" 2>&1; then
+        record "$name" "the x86_64 fixture did not link the way Wine's loader is: $(grep -m1 error "$d/cc.log" | cut -c1-160)"
+        return
+    fi
+    run_bounded "$d/out" "$d/err" env OCERZ_NO_CACHE_HOLDER=1 "$OCERZ" -v -native "$d/leaf_low"
+    rc=$?
+    run_bounded "$d/off.out" "$d/off.err" env OCERZ_NO_CACHE_HOLDER=1 OCERZ_NO_LEAF_LOW=1 "$OCERZ" -v -native "$d/leaf_low"
+    off=$(grep -c "^ocerz: jit: _[a-z]* is answered in place at " "$d/off.err")
+    for sym in _strlen _strnlen _strncmp _memcmp _bcmp _memchr _memcpy _memmove _memset; do
+        grep -q "^ocerz: jit: $sym is answered in place at " "$d/err" || missing="$missing $sym"
+    done
+    if grep -q "BRIDGE-FAULT" "$d/err"; then
+        reason="a fault inside a crossing ended the run: $(grep -m1 -A1 'BRIDGE-FAULT' "$d/err" | tr '\n' ' ' | cut -c1-200)"
+    elif [ "$rc" -ne 0 ]; then
+        reason="exit $rc, want 0: $(grep -h '^ocerz: ' "$d/err" | grep -v '^ocerz: [a-z]*: ' | head -1 | cut -c1-200)"
+    elif ! grep -q "low shadow window" "$d/err"; then
+        reason="the fixture did not get Wine's layout, so the case proves nothing"
+    elif ! cmp -s "$d/out" tests/dynamic/leaf_low.out; then
+        reason="printed '$(tr '\n' ' ' < "$d/out")', not tests/dynamic/leaf_low.out"
+    elif [ -n "$missing" ]; then
+        reason="the translator did not answer$missing in place in Wine's layout, so the run says nothing about src/leaf.s there"
+    elif [ "$off" -ne 0 ]; then
+        reason="OCERZ_NO_LEAF_LOW=1 still answered $off routines in place"
+    fi
+    record "$name" "$reason" "nine routines in place on both sides of 12 GB, and a store onto a read-only page reaches the handler"
+}
+
 case_native_unbound() {
     local name=native_unbound rc reason="" src="$TMP/unbound.c" bin="$TMP/unbound"
     local out="$TMP/native_unbound.out" err="$TMP/native_unbound.err"
@@ -16881,6 +16923,7 @@ case_native_static
 case_native_libpcap
 case_native_rosetta
 case_native_low_fastcall
+case_native_leaf_low
 case_native_unbound
 case_native_float
 case_native_classic_bind

@@ -59,4 +59,15 @@ static inline uint64_t ocerz_leaf_site(uint64_t pc, uint64_t lr)
     return pc;
 }
 
+/* In the Wine layout a routine is handed its pointers translated, and the guest's rdi and rsi wait in x17 and x16
+   meanwhile (src/jit.c, emit_leaf_low_args).  For a thread found inside a routine there, this puts the guest's two
+   back in a copy of its registers, so what is rebuilt from the copy is what the guest had at the stub. */
+static inline void ocerz_leaf_guest_args(uint64_t pc, uint64_t lr, int wine_layout, uint64_t *x)
+{
+    if (wine_layout && ocerz_leaf_site(pc, lr) != pc) {
+        x[28] = x[17];
+        x[27] = x[16];
+    }
+}
+
 #endif

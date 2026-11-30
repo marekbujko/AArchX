@@ -980,6 +980,8 @@ int ocerz_vm_thread_suspend_native(uint32_t port)
                 mach_msg_type_number_t n = ARM_THREAD_STATE64_COUNT;
                 memcpy(t->susp_gpr, t->gpr, sizeof t->susp_gpr);
                 if (thread_get_state(port, ARM_THREAD_STATE64, (thread_state_t)&hs, &n) == KERN_SUCCESS &&
+                    (ocerz_leaf_guest_args(arm_thread_state64_get_pc(hs), arm_thread_state64_get_lr(hs),
+                                           ocerz_low_base != 0, hs.__x), 1) &&
                     ocerz_jit_guest_gprs_at(t->vm,
                                             (const void *)(uintptr_t)ocerz_leaf_site(
                                                 arm_thread_state64_get_pc(hs), arm_thread_state64_get_lr(hs)),
@@ -2355,9 +2357,10 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx)
         struct OcerzVM *fvm = g_cur_cpu->vm;
         int in_jit = hpc && fvm && ocerz_jit_pc_in_arena(fvm, hpc);
         if (in_jit) {
-
-            ocerz_jit_fault_recover_regs(fvm, hpc,
-                uc->uc_mcontext->__ss.__x, g_cur_cpu);
+            uint64_t hx[29];
+            memcpy(hx, uc->uc_mcontext->__ss.__x, sizeof hx);
+            ocerz_leaf_guest_args(uc->uc_mcontext->__ss.__pc, uc->uc_mcontext->__ss.__lr, ocerz_low_base != 0, hx);
+            ocerz_jit_fault_recover_regs(fvm, hpc, hx, g_cur_cpu);
             ocerz_jit_fault_recover_xmm(fvm, hpc,
                 uc->uc_mcontext->__ns.__v, g_cur_cpu);
             ocerz_jit_fault_recover_flags(fvm, hpc, g_cur_cpu);

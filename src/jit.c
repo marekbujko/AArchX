@@ -398,6 +398,12 @@
  * while it ran, since a retired continuation may be translated from bytes the
  * crossing just rewrote.  A delivered signal fails the first test.
  *
+ * The Wine layout takes the same call.  The block asks of the stack what its
+ * call and ret forms ask (low_stack_fast), the crossing reads the guest's
+ * stack through the cpu, and the slot is read at its host address (ocerz_g2h).
+ * Before that every crossing in a Wine process took the trap: 47 ns for a
+ * getpid against 19.  OCERZ_NO_LOW_BRIDGE_FASTCALL=1 goes back.
+ *
  * A host-stack RAS entry lives only until the next trip out of translated
  * code, because every exit resets sp to the frame base, and a return whose
  * entry was lost that way used to leave the frame through the epilogue: the
@@ -493,7 +499,14 @@
  * routine is attributed to the branch that reached it (ocerz_leaf_site), so the
  * guest sees a fault at the stub with its registers exact, where a fault inside
  * a crossing ends the process.  The routines are reached through a copy made
- * at the start of the code arena, so the branch is a direct one.
+ * at the start of the code arena, so the branch is a direct one.  In the Wine
+ * layout the stub's block translates the pointers first and puts the guest's
+ * back after, as cache mode's does below (LeafLow, leaf_low_native_ok), and
+ * src/vm.c rebuilds rdi and rsi from where they wait when a fault or a
+ * suspension finds the thread inside a routine (ocerz_leaf_guest_args):
+ * strlen on short strings went from 8.3 to 0.84 times Rosetta's time there,
+ * and memcpy onto a read-only page reaches the handler where it ended the
+ * process.
  *
  * Cache mode uses the same routines from the other side.  There the guest's
  * strlen is Apple's x86 code, and when a block starts at the exported entry of
@@ -20239,7 +20252,7 @@ static int leaf_layout_ok(void)
 }
 
 /*
- * The in-place routines in the Wine layout, cache mode only.  A guest pointer
+ * The in-place routines in the Wine layout.  A guest pointer
  * is the host address there from 12 GB up to the top strip, and low_base
  * further on below 12 GB, so the block hands a routine its pointers
  * translated.  It first checks that each range the routine may touch lies on
@@ -20271,6 +20284,15 @@ static int leaf_low_layout_ok(void)
     static int off = -1;
     if (off < 0) off = getenv("OCERZ_NO_LEAF_LOW") ? 1 : 0;
     return !off && ocerz_low_base && ocerz_mode != OCERZ_MODE_NATIVE && g_lowstack && low_guard_fast_ok() &&
+           leaf_regs_ok();
+}
+
+/* Native mode's stubs in the same layout (emit_bridge_fastcall): the pointers are the same two kinds there. */
+static int leaf_low_native_ok(void)
+{
+    static int off = -1;
+    if (off < 0) off = getenv("OCERZ_NO_LEAF_LOW") ? 1 : 0;
+    return !off && ocerz_low_base && ocerz_mode == OCERZ_MODE_NATIVE && g_lowstack && low_guard_fast_ok() &&
            leaf_regs_ok();
 }
 
@@ -20421,8 +20443,6 @@ static void emit_bridge_fastcall(A64Buf *b, const X86Insn *insns, int i,
         xin = xout = 0xffff;
     static int no_blret = -1;
     if (no_blret < 0) no_blret = getenv("OCERZ_NO_BLRET") ? 1 : 0;
-    /* The same stack the call and ret forms ask for, the Wine layout's included (stack_fast): the crossing itself
-       reads the guest's stack through the cpu, and what the block does around it is a call's and a ret's. */
     static int low_off = -1;
     if (low_off < 0) low_off = getenv("OCERZ_NO_LOW_BRIDGE_FASTCALL") ? 1 : 0;
     int fast3 = g_pin_class == 3 && pin_slot(OCERZ_RSP) >= 0 && stack_plain_access_ok() &&
@@ -20432,7 +20452,17 @@ static void emit_bridge_fastcall(A64Buf *b, const X86Insn *insns, int i,
 
     uint64_t leaf_limit = 0;
     const void *leaf = leaf_layout_ok() ? ocerz_vdylib_leaf(id, &leaf_limit) : NULL;
-    /* The slot is read where the host has it: its guest address plus the base, or its place in the Wine layout. */
+    LeafLow leaf_low;
+    const LeafLow *leaf_lowp = NULL;
+    if (!leaf && leaf_low_native_ok() && !g_llh_n && g_mem_hoist_greg < 0) {
+        const void *named = ocerz_vdylib_leaf(id, &leaf_limit);
+        if (named && leaf_low_shape(named, &leaf_low)) {
+            leaf = named;
+            leaf_lowp = &leaf_low;
+        } else {
+            leaf_limit = 0;
+        }
+    }
     const uint64_t host_slot = (uint64_t)(uintptr_t)ocerz_g2h(slot);
 
     l0_flush_all(b);
@@ -20455,11 +20485,13 @@ static void emit_bridge_fastcall(A64Buf *b, const X86Insn *insns, int i,
             leaf_out[n_leaf_out++] = a64_label(b); a64_bcond(b, A64_HI, 0);
         }
         leaf_out_cb[n_leaf_out] = 1;
-        leaf_out[n_leaf_out++] = emit_leaf_call_ret(b, leaf, leaf_limit != 0, epi_sites, n_epi, NULL);
+        leaf_out[n_leaf_out++] = emit_leaf_call_ret(b, leaf_lowp ? leaf_lowp->call : leaf, leaf_limit != 0, epi_sites,
+                                                    n_epi, leaf_lowp);
         for (int k = 0; k < n_leaf_out; k++) {
             if (leaf_out_cb[k]) a64_patch_cbz(leaf_out[k], a64_label(b));
             else a64_patch_bcond(leaf_out[k], a64_label(b));
         }
+        if (leaf_lowp) ea_cache_reset();
     }
     a64_mov_imm64(b, JT1, host_slot);
     a64_ldr(b, 8, JT1, JT1, 0);

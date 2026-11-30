@@ -172,6 +172,8 @@ Translated code does not take the trap. When the JIT translates a stub it calls 
 
 A Wine process, whose low 4 GB live elsewhere, makes its crossings from inside the block as well. Up to and including 1.0.6 it did not: every call into a Mac library left its block for the trap, 47 ns for `getpid` and 70 ns for an Objective-C send against 19 and 41 now, measured in a program linked the way Wine's loader is. A session of Wine's `cmd /c ver` in native mode made 454,000 of its crossings through the trap before and makes 11,000 that way now. `OCERZ_NO_LOW_BRIDGE_FASTCALL=1` goes back, and `native_low_fastcall` in the native suite counts both ways with `OCERZ_BRIDGESTAT`.
 
+The string and memory routines are answered in place there too, with their pointers translated the way cache mode's are: `strlen` on short strings took 8.3 times Rosetta's time in that layout while every call crossed, and takes 0.84 to 1.07 times now; copies of up to 4 KB went from 1.2 times to 0.73. A fault inside one reaches the program's handler, where a fault inside a crossing ends the process: `memcpy` onto a read-only page did. `OCERZ_NO_LEAF_LOW=1` goes back, and `native_leaf_low` pins it.
+
 A call back into guest code is the expensive direction: about 430 ns, most of it three system calls that save and clear the signal mask and the alternate-stack state for the callback's fault recovery point, and a copy of the 6 KB cpu.
 
 Against cache mode, the cost shows only in code that crosses in a tight loop. Each ratio is the paired delta over the kernel at its default size and at half of it, on an Apple M5:
