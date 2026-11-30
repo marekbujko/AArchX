@@ -29,10 +29,6 @@ Everyone taking part follows the [code of conduct](CODE_OF_CONDUCT.md). Security
 4. **A commit message that states the rule, not the activity.** The subject is `area: what is now true`, for example `jit: a chain that cannot reach goes through a veneer instead of being dropped`, where the area is one of `jit`, `syscall`, `dyld`, `dyldapi`, `mem`, `vm`, `interp`, `decode`, `cache`, `native`, `tests`, `docs`. The body is prose: the symptom, what was measured, the mechanism, the fix, and the test.
 5. **The README stays true.** A claim it makes that a change invalidates is corrected in the same change.
 
-## Sign-off
-
-Commits are signed off under the [Developer Certificate of Origin](https://developercertificate.org/) (`git commit -s`), which states that you wrote the change or have the right to submit it under the project's license. No other trailers are used.
-
 ## Finding a bug
 
 The workflow the tree is built for: run the failing program with `-no-jit` first (if the symptom persists, it is not the JIT); reproduce it in the smallest program that shows it, under ocerz and under Rosetta or natively as the control; then narrow with the environment switches, which come in three families: `OCERZ_NO_<FEATURE>` turns one optimization off, `OCERZ_<AREA>LOG` and `OCERZ_PERFSTAT` print diagnostics, and `OCERZ_INTERP_LO`/`HI` and friends select a range. They are read once, at first use.

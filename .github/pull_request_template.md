@@ -17,6 +17,5 @@
 - [ ] The rebuilt `tests/unit/bin` binaries are committed separately as `tests: rebuild unit binaries`.
 - [ ] No inline comments; the prose block at the top of each changed file is updated instead.
 - [ ] The README and `docs/` are still true after this change.
-- [ ] Every commit is signed off (`git commit -s`) under the Developer Certificate of Origin.
 - [ ] Nothing here comes from disassembling, decompiling or otherwise reading Apple's proprietary binaries. Behaviour was found by running programs, public documentation and headers, or Apple's open-source releases.
 - [ ] No files derived from the macOS SDK (such as `runtime/apis`) are added.
