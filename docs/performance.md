@@ -224,6 +224,29 @@ So the translation is about as long as Rosetta's and at 500 functions takes fewe
 
 Two changes came out of it. An indirect jump, an indirect call and a `ret` each carried ninety words for the case their own cache misses, and a `ret` fifty more that nothing could reach; a program of 20,000 functions was 32 MB of code for 1.5 MB of x86. The unreachable words are gone and the others are one copy the blocks near it branch to, 18 MB (`OCERZ_NO_IND_SHARE=1`). And a site with more targets than its 32 entries now reads one entry of a 65,536-entry table all sites share before it probes the block table, whose two lines no cache holds (`OCERZ_NO_IND_WIDE=1`): 10% less time at 5,000 functions. In a Unity game under Wine in native mode the main thread went from 14.7 million cycles a frame to between 12.0 and 12.8 million with both; the next section has the frame rates.
 
+## The hot and the cold words of a block (off by default)
+
+The processor's own counters, read with the CPU Counters template of Instruments, say where the time of such a program goes. For 8,191 small functions that call each other directly, 120 million rounds, an M5:
+
+| | cycles | useful work | mispredicted work | waiting for instructions |
+| --- | --- | --- | --- | --- |
+| native arm64 | 27.4 G | 4.1 G | 8.2 G | 15.1 G |
+| Rosetta | 36.8 G | 6.6 G | 8.1 G | 22.1 G |
+| AArchX | 69.3 G | 7.2 G | 6.8 G | 55.2 G |
+
+AArchX runs about as many instructions as Rosetta there (41 a call against 38) and loses all of its time in the front end. A block is a prologue only the dispatcher enters, a body, and a tail of exit stubs, miss paths and constants: about 25 words that run among 150 that do not, so every body a program runs lies on lines of its own.
+
+`OCERZ_SPLIT=1` puts the bodies of the blocks translated one after another into a window of their own and leaves the rest where it was. The rest includes the words a call or a jump runs while nothing is chained to it and the path a `ret` takes when its prediction misses, which were a third of the body of a block that ends in a call and two thirds of one that ends in a `ret`. `OCERZ_SPLIT=2` also translates the rest of a function with its first block, so that its bodies are next to each other. Cycles per function call in that program, steady state:
+
+| | cycles per call |
+| --- | --- |
+| Rosetta | 23.4 |
+| AArchX | 43.7 |
+| AArchX, `OCERZ_SPLIT=1` | 31.0 |
+| AArchX, `OCERZ_SPLIT=2` | 28.0 |
+
+It is off by default, for three reasons. The game of the next section did not gain a frame rate a warm fanless machine can show: its main thread spends 52% of its cycles waiting for instructions, 30% waiting on data and 14% on useful work, and 43%, 36% and 16% with `OCERZ_SPLIT=2`. A split block is not kept in the translation cache, so cache mode is split only with `OCERZ_TCACHE=off`. And the branches of a split block are not profiled, because a block that is translated again alone lands megabytes from its function, and that costs more than the split wins: 46 cycles a call against 31 in the program above.
+
 ## A game's frame rate, 30 November 2026
 
 A Unity game from Steam, the Windows build, run through the Wine that MacNdCheese ships with DXMT, at its main menu with the window in front (the game holds itself to 120 fps in the background, so a window that is not in front measures nothing). Frames are counted from the Metal HUD's log over about two minutes, on an M5 MacBook Air with macOS 27; the same Steam bottle and the same Wine for every row.

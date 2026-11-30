@@ -2023,6 +2023,46 @@ if [ "$kept" -ge 2 ] && [ "$kept_off" -eq 0 ]; then
 else
     echo "FAIL dind_many_shared ($kept kept lines, want one for calls and one for jumps; $kept_off with OCERZ_NO_IND_SHARE=1, want 0)"; fail=$((fail+1))
 fi
+# The hot and cold split (src/jit.c, "hot and cold"): with OCERZ_SPLIT=1 a block's body goes to a hot window and its
+# prologue, exit stubs and miss paths stay behind; with 2 the rest of a function is translated with its first block.
+# A block is then two ranges, found by an address in either: programs that fault inside translated code, rewrite it,
+# run string instructions through out-of-line arms and return through 2,048 functions run both ways again, in the
+# plain layout and the Wine one, and -v must say the windows were opened (and must not without the switch).
+split_rerun() {
+    local bin="$1" golden="$2" level="$3" name
+    name="$(basename "$bin")_split$level"
+    if [ ! -x "$bin" ]; then
+        echo "FAIL $name (the earlier case left no program)"; fail=$((fail+1)); return
+    fi
+    export OCERZ_SPLIT="$level"
+    run_bounded "$TMP/$name.out" "$TMP/$name.err" "$OCERZ" "$bin"
+    local got_code=$?
+    unset OCERZ_SPLIT
+    if [ "$got_code" = 0 ] && cmp -s "$TMP/$name.out" "$golden"; then
+        echo "PASS $name"; pass=$((pass+1))
+    else
+        echo "FAIL $name (exit=$got_code; first difference: $(diff "$golden" "$TMP/$name.out" | sed -n 2p))"; fail=$((fail+1))
+    fi
+}
+for level in 1 2; do
+    split_rerun "$TMP/dind_many" tests/dynamic/ind_many.out $level
+    split_rerun "$TMP/dind_many_low/dind_many_low" tests/dynamic/ind_many.out $level
+    split_rerun "$TMP/drep_string" tests/dynamic/rep_string.out $level
+    split_rerun "$TMP/drep_string_low/drep_string_low" tests/dynamic/rep_string.out $level
+    split_rerun "$TMP/dnzcv_regen_fault" tests/dynamic/nzcv_regen_fault.out $level
+    split_rerun "$TMP/dcallret_fault_low/dcallret_fault_low" tests/guest/expect/callret_fault.out $level
+    split_rerun "$TMP/dfault_link_low/dfault_link_low" tests/guest/expect/fault_link.out $level
+    split_rerun "$TMP/dsmc_ras_low/dsmc_ras_low" tests/dynamic/smc_ras.out $level
+    split_rerun "$TMP/dsmc_chain_low/dsmc_chain_low" tests/dynamic/smc_chain.out $level
+    split_rerun "$TMP/dx87_arith" tests/dynamic/x87_arith.out $level
+done
+said_split=$(env OCERZ_TCACHE=off OCERZ_SPLIT=2 "$OCERZ" -v "$TMP/dind_many" 2>&1 >/dev/null | grep -c "jit: block bodies go to hot windows of .* a function's blocks together")
+said_plain=$(env OCERZ_TCACHE=off "$OCERZ" -v "$TMP/dind_many" 2>&1 >/dev/null | grep -c 'jit: block bodies go to hot windows')
+if [ "$said_split" -eq 1 ] && [ "$said_plain" -eq 0 ]; then
+    echo "PASS dind_many_split_said (windows opened with the switch; none without)"; pass=$((pass+1))
+else
+    echo "FAIL dind_many_split_said ($said_split lines with OCERZ_SPLIT=2, want 1; $said_plain without, want 0)"; fail=$((fail+1))
+fi
 run_low_golden_case dslot_jump_low tests/dynamic/slot_jump.c tests/dynamic/slot_jump.out
 run_low_golden_case dwine_guard_low tests/dynamic/wine_guard.c tests/dynamic/wine_guard.out
 run_low_golden_case dlowstack_disp_low tests/dynamic/lowstack_disp.c tests/dynamic/lowstack_disp.out

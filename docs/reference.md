@@ -200,6 +200,8 @@ bug is in what that switch controls.
 | `OCERZ_NO_LEAF_INPLACE=1` | call `strlen`, `memcpy` and the nine other string and memory routines the ordinary way instead of through AArchX's own arm64 versions |
 | `OCERZ_NO_IND_SHARE=1` | give every indirect jump, indirect call and `ret` its own copy of the code that follows a miss in the site's cache, instead of one copy the blocks near it share |
 | `OCERZ_NO_IND_WIDE=1` | after such a miss go straight to the probe of the block table, without the 65,536-entry table all sites share |
+| `OCERZ_SPLIT=1` | put the body of every 64-bit block in a hot window, apart from its prologue, exit stubs and miss paths; `OCERZ_SPLIT=2` also translates the rest of a function with its first block. Off by default; a split block is not kept in the translation cache and its branches are not profiled |
+| `OCERZ_SPLIT_PROBE=1` | with `OCERZ_SPLIT`, profile the branches of split blocks as those of any other block |
 | `OCERZ_NO_LEAF_LOW=1` | in the Wine layout, leave those routines to their translated x86 code (cache mode) or to the ordinary crossing (native mode) instead of handing AArchX's versions translated pointers |
 | `OCERZ_NO_MEMFN_PLAIN=1` | translate the system's string and memory routines with ordered accesses when the rest of the process has them |
 | `OCERZ_NO_FPB_DEFER=1` | check every floating-point result immediately instead of once per batch |

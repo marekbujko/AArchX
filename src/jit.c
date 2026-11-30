@@ -1046,6 +1046,9 @@ typedef struct JitBlock {
     uint32_t epi_off;                   /* where its common epilogue starts, 0 if none (epi_share) */
     uint16_t epi_w;                     /* that epilogue's words, at the block's end */
     uint8_t epi_shared;                 /* it is one branch to a copy elsewhere: code_words is epi_off + 1 */
+    uint32_t *hot;                      /* a split block's body, in a hot window; NULL for any other block (hot_split) */
+    uint32_t hot_w;                     /* that body's words */
+    uint32_t cold_w;                    /* its prologue and tail together, the words at code */
 } JitBlock;
 
 static inline uint64_t blk_rip(const JitBlock *b) { return jit_key_rip(b->key); }
@@ -1070,9 +1073,16 @@ static inline const X86Insn *blk_insn_full(const JitBlock *b, int i)
  */
 /* pro_w, not lay->caller: the caller frees lay, and teardown can destroy it before the copy (block_destroy) */
 static inline int blk_is_cont(const JitBlock *b) { return b->lay && b->pro_w; }
+/*
+ * A split block (see "hot and cold") keeps its body in a hot window and its
+ * prologue and tail together at code.  Offsets into it are from the body, as a
+ * placed continuation's are from lay->h, so a word of the tail has the offset
+ * its distance from the body gives, and code_words is that distance to the
+ * tail's end: a bound for those offsets, not a count of words that are its own.
+ */
 static inline const uint32_t *blk_base(const JitBlock *b)
 {
-    return blk_is_cont(b) ? b->lay->h : (const uint32_t *)(const void *)b->code;
+    return b->hot ? b->hot : blk_is_cont(b) ? b->lay->h : (const uint32_t *)(const void *)b->code;
 }
 typedef struct { const uint32_t *lo, *hi; } CodeRange;
 static int blk_ranges(const JitBlock *b, CodeRange out[2])
@@ -1080,6 +1090,11 @@ static int blk_ranges(const JitBlock *b, CodeRange out[2])
     const uint32_t *c = (const uint32_t *)(const void *)b->code;
     const JitLayout *L = b->lay;
     if (!c) return 0;
+    if (b->hot) {
+        out[0] = (CodeRange){ b->hot, b->hot + b->hot_w };
+        out[1] = (CodeRange){ c, c + b->cold_w };
+        return 2;
+    }
     if (!L) { out[0] = (CodeRange){ c, c + b->code_words }; return 1; }
     if (b->pro_w) {
         out[0] = (CodeRange){ L->h, L->h + b->code_words };
@@ -1139,6 +1154,8 @@ struct OcerzJit {
     uint64_t blocks_translated;
 
     JitCodeIndex *ci;
+    JitCodeIndex *hci;                  /* split blocks by where their bodies are, which is the order they were made in */
+    uint32_t *hot_lo, *hot_cur, *hot_end;   /* the hot window bodies go into now, and where its cold words began */
     uint32_t *dispatch_stub;
     uint32_t *dispatch_stub32;
     uint32_t *dispatch_stub_p, *dispatch_stub32_p;   /* the single runner's plain blocks' */
@@ -1468,6 +1485,90 @@ static uint64_t g_self_rip;
 static uint32_t *g_body_entry;
 static uint32_t *g_loop_entry;
 static uint32_t *g_stop_patch;
+/*
+ * ---- hot and cold ----
+ * A block is a prologue only the dispatcher enters, a body, and a tail of
+ * exit stubs, out-of-line arms, constants and an epilogue that run rarely or
+ * never: about 25 words that run among 150 that do not.  Laid end to end, the
+ * bodies a program runs are each on lines and pages of their own, and the
+ * processor's counters put all of the time a program of thousands of small
+ * functions loses to Rosetta in waiting for instructions to arrive: 55 G cycles
+ * against 22 G over 8,191 functions, where the work done and the mispredicted
+ * work are the same.  A taken branch to a line not yet fetched costs about
+ * 4.4 cycles there and one within a line 1.5.
+ *
+ * A split block keeps its prologue and its tail together where a block's words
+ * always went, and its body in a hot window: HOT_WINDOW words taken from the
+ * arena ahead of the cold words of the blocks that fill it, so the bodies
+ * translated one after another lie one after another.  The prologue ends in a
+ * branch to the body; the body's side exits and arms branch to the tail as
+ * before, and the window is left for a new one once the cold words have grown
+ * HOT_REACH bytes past its start, which keeps a test-bit branch (32 KB) and
+ * every other form in reach; a block whose words end further than HOT_FAR from
+ * its body, or whose body does not fit what is left of the window, is
+ * translated again whole.  JitBlock.hot, hot_w and cold_w say where the two
+ * parts are, blk_base and blk_ranges answer for both, and a second index
+ * (jit->hci) finds a block by an address in its body.  A block kept in the
+ * translation cache is not split, since a record is one run of words, nor is a
+ * placed continuation, a 32-bit block or one of another pinning class.
+ *
+ * The body is only what runs.  The words an exit runs while nothing is chained
+ * to it (ColdExit), a third of the body of a block that ends in a call, are
+ * emitted with the tail, and a ret's emitter goes cold itself after its ret
+ * (split_go_cold), which leaves the miss path, two thirds of such a body,
+ * behind.  A split block reserves no room for a continuation and its branches
+ * are not probed (OCERZ_SPLIT_PROBE=1 probes them): a probed block is retired
+ * at its verdict, and the copy that replaces it lands megabytes from the
+ * blocks of its function, which costs more than the split wins (46 cycles a
+ * call against 31 over those 8,191 functions).  OCERZ_SPLIT=1 turns the split
+ * on; it is off by default, since a game's frame rate has not shown the gain
+ * the functions did (43.7 cycles a call to 31.0, and 28.0 with fn_fill).
+ */
+#define HOT_WINDOW 1024u
+#define HOT_ROOM 256
+#define HOT_REACH (20u << 10)
+#define HOT_FAR (30u << 10)
+static int g_split, g_split_fail, g_split_ban;
+static uint32_t *g_split_pro;               /* a split block's prologue, at code_cur, once its body has moved to the window */
+static uint32_t g_split_pro_w;
+/* What a split block's body leaves for its tail: the words an exit runs while nothing is chained to it. */
+typedef struct {
+    uint32_t *site, *intr;                  /* the body's branch, and the poll that goes the same way */
+    uint64_t rip;
+    void *tag_blk;
+    int tag_idx;
+    int extra;                              /* its g_stop_extra entry, for stop == 2 */
+    uint8_t link, stop;                     /* the branch is a bl; it is the block's stop patch (1) or an extra one (2) */
+} ColdExit;
+#define COLD_EXIT_MAX 24
+static ColdExit g_cold_exit[COLD_EXIT_MAX];
+static int g_n_cold_exit;
+static int g_split_hot;                     /* the words being emitted are a split block's body */
+static int g_split_probe;                   /* OCERZ_SPLIT_PROBE: a split block probes its branches as any other does */
+static uint32_t *g_hot_stop;                /* where that body ended */
+static uint32_t *g_cold_at, *g_cold_end;    /* where its cold words go on: after the prologue */
+/* The rest of what is emitted for this block is cold.  A terminal instruction calls it after its last hot word. */
+static void split_go_cold(A64Buf *b)
+{
+    if (!g_split_hot)
+        return;
+    g_split_hot = 0;
+    g_hot_stop = b->p;
+    b->start = b->p = g_cold_at;
+    b->end = g_cold_end;
+}
+static int hot_split_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("OCERZ_SPLIT"); on = e && atoi(e) >= 1; }
+    return on;
+}
+static int fn_fill_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("OCERZ_SPLIT"); on = e && atoi(e) >= 2; }
+    return on;
+}
 static JitLayout *g_place;                  /* the reservation this translation fills, when it is a placed continuation */
 static uint32_t *g_place_pro;               /* its prologue, once the body has moved into the reservation */
 static uint32_t g_place_pro_w;
@@ -17884,7 +17985,7 @@ static int emit_cmp_test_jcc(A64Buf *b, const X86Insn *producer,
         g_side[g_n_side].jcc_rip = jcc->rip;
         g_side[g_n_side].ft_rip = jcc->rip + jcc->len;
         g_side[g_n_side].ft_site = NULL;
-        g_side[g_n_side].probe = !need_rec && probe_wanted(jcc->rip, jcc->rip + jcc->len);
+        g_side[g_n_side].probe = !need_rec && !(g_split && !g_split_probe) && probe_wanted(jcc->rip, jcc->rip + jcc->len);
         if (rec_stub) {
             g_side[g_n_side].rec_ccop = ccop; g_side[g_n_side].rec_src = record_src; g_side[g_n_side].rec_dst = record_dst;
             g_side[g_n_side].rec_imm_pending = rec_imm_pending; g_side[g_n_side].rec_imm = rec_imm;
@@ -19363,7 +19464,7 @@ static void cont_hot_add(uint64_t key)
 static uint32_t cont_reserve(uint64_t retaddr)
 {
     OcerzJit *jit = g_xlat_jit;
-    if (!cont_place_on() || g_place || g_xlat_mode32 || !jit || jit->stop_requested || !g_cur_blk ||
+    if (!cont_place_on() || g_place || g_split || g_xlat_mode32 || !jit || jit->stop_requested || !g_cur_blk ||
         !xmm_global_enabled() || retaddr == g_self_rip ||
         (ocerz_tcache_mode() == OCERZ_TC_ROUNDTRIP && tc_usable(jit)))
         return 0;
@@ -19384,7 +19485,8 @@ static uint32_t cont_reserve(uint64_t retaddr)
         return (uint32_t)fixed;
     } else if (s && s->code && s->body_code && s->pin_class == 3) {
         /* a placed copy cannot share the epilogue its model shares (epi_share) */
-        w = s->code_words - (uint32_t)(s->body_code - blk_base(s)) + 24 + (s->epi_shared ? s->epi_w - 1u : 0u);
+        w = (s->hot ? s->hot_w + s->cold_w : s->code_words - (uint32_t)(s->body_code - blk_base(s))) + 24 +
+            (s->epi_shared ? s->epi_w - 1u : 0u);
     } else {
         int n = cont_predecode(retaddr);
         if (!n)
@@ -19486,14 +19588,18 @@ static int emit_call_ret(A64Buf *b, const X86Insn *insn, uint32_t **exit_sites,
                 g_cont_r = res;
                 g_cont_rip = retaddr;
             }
-            uint32_t *callee_fb = a64_label(b);
-            *pb_callee = 0x94000000u | ((uint32_t)(callee_fb - pb_callee) & 0x03ffffffu);
-            a64_mov_imm64(b, JT0, target);
-            a64_str(b, 8, JT0, 20, RIP_OFF);
-            a64_mov_imm64(b, 0, OCERZ_STEP_OK);
-            epi_sites[*n_epi] = a64_label(b);
-            a64_b(b, 0);
-            (*n_epi)++;
+            if (g_split_hot && !trip && g_n_cold_exit < COLD_EXIT_MAX) {
+                g_cold_exit[g_n_cold_exit++] = (ColdExit){ .site = pb_callee, .rip = target, .link = 1 };
+            } else {
+                uint32_t *callee_fb = a64_label(b);
+                *pb_callee = 0x94000000u | ((uint32_t)(callee_fb - pb_callee) & 0x03ffffffu);
+                a64_mov_imm64(b, JT0, target);
+                a64_str(b, 8, JT0, 20, RIP_OFF);
+                a64_mov_imm64(b, 0, OCERZ_STEP_OK);
+                epi_sites[*n_epi] = a64_label(b);
+                a64_b(b, 0);
+                (*n_epi)++;
+            }
             g_chain_target = 0;
             g_jcc_edge[0].target_rip = target;
             g_jcc_edge[0].patch_b = pb_callee;
@@ -19636,6 +19742,7 @@ static int emit_call_ret(A64Buf *b, const X86Insn *insn, uint32_t **exit_sites,
             if (g_pin_class == 3 && fast3 && ras_body_only()) {
                 if (!xmm_global_enabled()) emit_xmm_pin_spill_all(b);
                 if (use_ret) a64_ret(b); else a64_br(b, JT0);
+                split_go_cold(b);
                 not_body = NULL;
             } else if (g_pin_class == 3) {
                 not_body = a64_label(b); a64_tbz(b, JT0, 0, 0);
@@ -21664,6 +21771,18 @@ static uint32_t *emit_body_chain_tail(A64Buf *b, uint64_t target_rip, int poll,
     for (; g_tail_gap > 1; g_tail_gap--)
         a64_emit32(b, 0xd4200000u);
     g_tail_gap = 0;
+    if (g_split_hot && g_pin_class == 3 && g_n_cold_exit < COLD_EXIT_MAX) {
+        ColdExit *c = &g_cold_exit[g_n_cold_exit++];
+        *c = (ColdExit){ .site = patch_b, .intr = intr, .rip = target_rip, .tag_blk = g_tag_blk, .tag_idx = g_tag_idx,
+                         .stop = patch_stop ? 1 : extra_stop ? 2 : 0 };
+        if (patch_stop) {
+            g_stop_patch = patch_b;
+        } else if (extra_stop) {
+            c->extra = g_n_stop_extra;
+            stop_extra_add(patch_b, NULL);
+        }
+        return patch_b;
+    }
     uint32_t *fallback = a64_label(b);
     a64_patch_b(patch_b, fallback);
     if (intr)
@@ -22341,9 +22460,17 @@ static int build_fault_flag_recipes(const X86Insn *insns, int n,
     return found;
 }
 
+static int code_index_append_to(JitCodeIndex **slot, JitBlock *block);
 static int code_index_append_locked(OcerzJit *jit, JitBlock *block)
 {
-    JitCodeIndex *index = __atomic_load_n(&jit->ci, __ATOMIC_RELAXED);
+    if (block->hot && !code_index_append_to(&jit->hci, block))
+        return 0;
+    return code_index_append_to(&jit->ci, block);
+}
+
+static int code_index_append_to(JitCodeIndex **slot, JitBlock *block)
+{
+    JitCodeIndex *index = __atomic_load_n(slot, __ATOMIC_RELAXED);
     size_t count = index
         ? __atomic_load_n(&index->count, __ATOMIC_RELAXED) : 0;
 
@@ -22366,7 +22493,7 @@ static int code_index_append_locked(OcerzJit *jit, JitBlock *block)
                    count * sizeof(next->blocks[0]));
         next->blocks[count] = block;
         __atomic_store_n(&next->count, count + 1, __ATOMIC_RELEASE);
-        __atomic_store_n(&jit->ci, next, __ATOMIC_RELEASE);
+        __atomic_store_n(slot, next, __ATOMIC_RELEASE);
         return 1;
     }
 
@@ -22434,7 +22561,7 @@ static void emit_oolslow_arms(A64Buf *b, uint32_t **exit_sites, int *n_exits)
             sane = g_oolslow[k].sites[i] >= g_push_entry && g_oolslow[k].sites[i] < b->p;
         if (!sane) {
             static int nwarn;
-            if (nwarn++ < 40) {
+            if (!b->overflow && nwarn++ < 40) {
                 char tb[128] = "";
                 if (g_oolslow[k].insn) ocerz_format_insn(g_oolslow[k].insn, tb, sizeof tb);
                 fprintf(stderr, "ocerz: warning: dropping stale oolslow arm (site/back outside the current block)"
@@ -26287,6 +26414,30 @@ static JitBlock *translate_one(OcerzJit *jit, uint64_t rip, int mode32)
         if (pp + pad < (uint8_t *)jit->code_end)
             jit->code_cur = (uint32_t *)(void *)(pp + pad);
     }
+    g_split = g_split_fail = 0;
+    g_split_pro = NULL;
+    g_split_hot = 0;
+    g_n_cold_exit = 0;
+    g_hot_stop = NULL;
+    int split_try = hot_split_on() && !g_split_ban && !g_place && !mode32 && !jit->stop_requested &&
+                    !(ocerz_tcache_mode() != OCERZ_TC_OFF && tc_usable(jit));
+    g_split_probe = ENV_ON("OCERZ_SPLIT_PROBE");
+    if (split_try && (!jit->hot_cur || jit->hot_end - jit->hot_cur < HOT_ROOM ||
+                      (size_t)((uint8_t *)jit->code_cur - (uint8_t *)jit->hot_lo) > HOT_REACH)) {
+        if ((size_t)(jit->code_end - jit->code_cur) > HOT_WINDOW + 8192) {
+            static int said;
+            if (!said) {
+                said = 1;
+                OCERZ_LOG("jit: block bodies go to hot windows of %u words, the first at %p%s\n", HOT_WINDOW,
+                          (void *)jit->code_cur, fn_fill_on() ? ", a function's blocks together" : "");
+            }
+            jit->hot_lo = jit->hot_cur = jit->code_cur;
+            jit->hot_end = jit->hot_cur + HOT_WINDOW;
+            jit->code_cur = jit->hot_end;
+        } else {
+            split_try = 0;
+        }
+    }
     A64Buf b = { jit->code_cur, jit->code_cur, jit->code_end, 0, 0 };
     uint32_t *entry = b.p;
     g_push_entry = entry;
@@ -26361,7 +26512,26 @@ static JitBlock *translate_one(OcerzJit *jit, uint64_t rip, int mode32)
                 }
             }
         }
-        g_body_entry = g_place_pro ? entry : a64_label(&b);
+        if (split_try && !g_place && !g_tc_on && g_pin_class == 3 && xmm_global_enabled() && !b.overflow) {
+            uint32_t *H = jit->hot_cur;
+            a64_b(&b, (int32_t)(H - b.p));
+            if (!b.overflow) {
+                g_split_pro = entry;
+                g_split_pro_w = (uint32_t)(b.p - entry);
+                jit->code_cur = b.p;
+                b.start = H;
+                b.p = H;
+                b.end = jit->hot_end;
+                entry = H;
+                g_push_entry = H;
+                g_tc_entry = H;
+                g_split = 1;
+                g_split_hot = 1;
+                g_cold_at = jit->code_cur;
+                g_cold_end = jit->code_end;
+            }
+        }
+        g_body_entry = g_place_pro || g_split ? entry : a64_label(&b);
         emit_reload_mem_base(&b);
         body_noreload = a64_label(&b);
         {
@@ -26960,7 +27130,7 @@ static JitBlock *translate_one(OcerzJit *jit, uint64_t rip, int mode32)
                 g_side[g_n_side].jcc_rip = insn->rip;
                 g_side[g_n_side].ft_rip = insn->rip + insn->len;
                 g_side[g_n_side].ft_site = NULL;
-                g_side[g_n_side].probe = probe_wanted(insn->rip, insn->rip + insn->len);
+                g_side[g_n_side].probe = !(g_split && !g_split_probe) && probe_wanted(insn->rip, insn->rip + insn->len);
                 if (g_cc_cbz_reg >= 0) {
                     if (g_cc_cbz_nz) a64_cbnz(&b, g_cc_cbz_sf, g_cc_cbz_reg, 0);
                     else             a64_cbz(&b, g_cc_cbz_sf, g_cc_cbz_reg, 0);
@@ -27348,6 +27518,40 @@ promo_push_fallthrough:
     /* a body that runs off its end goes to the epilogue, which is now emitted last */
     epi_sites[n_epi++] = a64_label(&b);
     a64_b(&b, 0);
+    uint32_t *hot_stop = NULL;
+    if (g_split) {
+        if (jit->code_cur != g_split_pro + g_split_pro_w)
+            g_split_fail = 1;
+        split_go_cold(&b);
+        hot_stop = g_hot_stop;
+        void *tag_was = g_tag_blk;
+        int idx_was = g_tag_idx;
+        for (int k = 0; k < g_n_cold_exit; k++) {
+            const ColdExit *c = &g_cold_exit[k];
+            uint32_t *fallback = a64_label(&b);
+            if (c->link)
+                *c->site = 0x94000000u | ((uint32_t)(fallback - c->site) & 0x03ffffffu);
+            else
+                a64_patch_b(c->site, fallback);
+            if (c->intr)
+                a64_patch_cbz(c->intr, fallback);
+            if (c->stop == 1)
+                g_stop_target = fallback;
+            else if (c->stop == 2)
+                g_stop_extra[c->extra].target = fallback;
+            g_tag_blk = c->tag_blk;
+            g_tag_idx = c->tag_idx;
+            emit_side_tag(&b, 20);
+            a64_mov_imm64(&b, JT0, c->rip);
+            a64_str(&b, 8, JT0, 20, RIP_OFF);
+            a64_mov_imm64(&b, 0, c->tag_blk ? OCERZ_STEP_PROFILE : OCERZ_STEP_OK);
+            epi_sites[n_epi++] = a64_label(&b);
+            a64_b(&b, 0);
+        }
+        g_tag_blk = tag_was;
+        g_tag_idx = idx_was;
+        g_n_cold_exit = 0;
+    }
     int side_patch_oor = 0;
     for (int k = 0; k < g_n_side; k++)
         if (g_side[k].probe && !blk->prof) blk->prof = (JitProf *)calloc(SIDE_MAX, sizeof(JitProf));
@@ -27687,6 +27891,28 @@ promo_push_fallthrough:
     ocerz_jit_wx_open = 0;
     pthread_jit_write_protect_np(1);
 
+    /* A split block whose body did not fit the window, or whose tail is out of a branch's reach, is translated again
+       whole.  Its words are left where they are: something may still hold an address among them. */
+    if (g_split && (b.overflow || side_patch_oor || g_split_fail ||
+                    (size_t)((uint8_t *)b.p - (uint8_t *)entry) > HOT_FAR)) {
+        if (!b.overflow)
+            jit->code_cur = b.p;
+        jit->hot_cur = NULL;
+        g_split = 0;
+        g_split_pro = NULL;
+        g_pin = NULL; g_pin_hold = NULL; g_n_pinned = 0; g_pin_class = 0;
+        g_lowstack = 0;
+        g_lowptr = 0;
+        g_m32low = 0;
+        g_cur_blk = NULL;
+        g_pe_insns = NULL;
+        block_destroy(blk);
+        g_split_ban = 1;
+        JitBlock *whole = translate_one(jit, rip, mode32);
+        g_split_ban = 0;
+        return whole;
+    }
+
     /* A copy that overflowed its reservation, or the arena before it got there, is dropped: H stays as it is. */
     if (g_place && (b.overflow || (g_place_pro && side_patch_oor))) {
         if (!g_place_pro) {
@@ -27756,14 +27982,25 @@ promo_push_fallthrough:
         return blk;
     }
 
-    sys_icache_invalidate(entry, (size_t)((b.p - entry) * 4));
-    if (g_place_pro) {
-        blk->code = (JitBlockFn)g_place_pro;
-        blk->lay = g_place;
-        blk->pro_w = (uint16_t)g_place_pro_w;
-    } else {
+    if (g_split) {
+        sys_icache_invalidate(entry, (size_t)((hot_stop - entry) * 4));
+        sys_icache_invalidate(g_split_pro, (size_t)((b.p - g_split_pro) * 4));
         jit->code_cur = b.p;
-        blk->code = (JitBlockFn)entry;
+        jit->hot_cur = hot_stop;
+        blk->code = (JitBlockFn)g_split_pro;
+        blk->hot = entry;
+        blk->hot_w = (uint32_t)(hot_stop - entry);
+        blk->cold_w = (uint32_t)(b.p - g_split_pro);
+    } else {
+        sys_icache_invalidate(entry, (size_t)((b.p - entry) * 4));
+        if (g_place_pro) {
+            blk->code = (JitBlockFn)g_place_pro;
+            blk->lay = g_place;
+            blk->pro_w = (uint16_t)g_place_pro_w;
+        } else {
+            jit->code_cur = b.p;
+            blk->code = (JitBlockFn)entry;
+        }
     }
     blk->body_code = g_body_entry;
     blk->body_noreload = body_noreload;
@@ -27940,7 +28177,7 @@ promo_push_fallthrough:
     {
         static int ec = -1;
         if (ec < 0) ec = getenv("OCERZ_EMITCHECK") ? 1 : 0;
-        if (ec && blk->code) {
+        if (ec && blk->code && !blk->hot) {
             const uint32_t *cw = blk_base(blk);
             for (uint32_t w = 0; w < blk->code_words; w++) {
                 uint32_t v = cw[w];
@@ -28035,6 +28272,23 @@ static const JitBlock *fault_block(const OcerzJit *jit, const uint32_t *pc)
         return NULL;
     if (pc < jit->code_base || pc >= jit->code_end)
         return NULL;
+    const JitCodeIndex *hot = __atomic_load_n(&jit->hci, __ATOMIC_ACQUIRE);
+    size_t hn = hot ? __atomic_load_n(&hot->count, __ATOMIC_ACQUIRE) : 0;
+    if (hn) {
+        size_t l = 0, h = hn;
+        while (l < h) {
+            size_t mid = l + (h - l) / 2;
+            if ((const uint32_t *)hot->blocks[mid]->hot <= pc)
+                l = mid + 1;
+            else
+                h = mid;
+        }
+        if (l) {
+            const JitBlock *s = hot->blocks[l - 1];
+            if (s->hot && pc < s->hot + s->hot_w)
+                return s;
+        }
+    }
     const JitCodeIndex *index =
         __atomic_load_n(&jit->ci, __ATOMIC_ACQUIRE);
     if (!index)
@@ -28057,6 +28311,8 @@ static const JitBlock *fault_block(const OcerzJit *jit, const uint32_t *pc)
     if (!base)
         return NULL;
     const JitLayout *L = b->lay;
+    if (b->hot)
+        return pc < base + b->cold_w ? b : NULL;
     if (!L)
         return pc < base + b->code_words ? b : NULL;
     if (b->pro_w)
@@ -28198,6 +28454,8 @@ static int fault_insn_index(const JitBlock *b, const uint32_t *pc)
         return -1;
     const uint32_t *base = blk_base(b);
     if (blk_is_cont(b) && !(pc >= base && pc < base + b->code_words))
+        return -1;
+    if (b->hot && !blk_has_pc(b, pc))
         return -1;
     uint32_t off = (uint32_t)(pc - base);
     for (int k = 0; k < b->n_oslow; k++)
@@ -28771,6 +29029,7 @@ void ocerz_jit_destroy(OcerzJit *jit)
 
     pending_clear();
     code_index_destroy(__atomic_load_n(&jit->ci, __ATOMIC_RELAXED));
+    code_index_destroy(__atomic_load_n(&jit->hci, __ATOMIC_RELAXED));
     munmap(jit->code_base, jit->code_bytes);
     free(jit);
 }
@@ -30924,6 +31183,17 @@ static void code_index_reset_locked(OcerzJit *jit)
     next->capacity = 4096;
     next->count = 0;
     __atomic_store_n(&jit->ci, next, __ATOMIC_RELEASE);
+    JitCodeIndex *hold = __atomic_load_n(&jit->hci, __ATOMIC_RELAXED);
+    if (hold) {
+        JitCodeIndex *hnext = (JitCodeIndex *)malloc(sizeof(*hnext) + 4096 * sizeof(hnext->blocks[0]));
+        if (!hnext)
+            abort();
+        hnext->older = hold;
+        hnext->capacity = 4096;
+        hnext->count = 0;
+        __atomic_store_n(&jit->hci, hnext, __ATOMIC_RELEASE);
+    }
+    jit->hot_lo = jit->hot_cur = jit->hot_end = NULL;
 }
 
 static void jit_arena_reset_locked(OcerzJit *jit)
@@ -31117,6 +31387,83 @@ static int jit_flush(struct OcerzVM *vm, OcerzJit *jit)
     __atomic_add_fetch(&g_flush_gen, 1, __ATOMIC_SEQ_CST);
     __atomic_store_n(&g_flush_req, 0, __ATOMIC_SEQ_CST);
     return ok;
+}
+
+/*
+ * A split block's neighbours in the window are whatever was translated next,
+ * which is the callee and its callees, not the rest of its own function.  When
+ * a block is translated because it is about to run (ocerz_jit_step), the rest
+ * of its function is translated with it: the blocks its exits lead to within
+ * FN_SPAN bytes above it and the one its final call returns to, lowest address
+ * first, then theirs, FN_BLOCKS at most, never the function a call enters.
+ * Only blocks that will be entered are made: the not-taken side of a branch is
+ * already part of the block that holds the branch.  They are translated with no thread's
+ * registers to go by, as a placed continuation is.  OCERZ_SPLIT=2 turns it on
+ * with the split.
+ */
+#define FN_SPAN 4096u
+#define FN_BLOCKS 24
+/* The places a translated block goes on to inside its own function: the targets of its exits, except the function
+   a final call enters, and the instruction that call returns to. */
+static void fn_exits(const JitBlock *b, uint64_t lo, uint64_t hi, uint64_t *seen, int *ns, uint64_t *todo, int *nt)
+{
+    if (!b || b->n_insns <= 0)
+        return;
+    int last = b->n_insns - 1;
+    int calls = blk_insn_op(b, last) == OCERZ_OP_CALL;
+    uint64_t after = blk_insn_rip(b, last) + blk_insn_len(b, last);
+    uint64_t want[10];
+    int nw = 0;
+    for (int e = 0; e < b->n_edges && nw < 8; e++)
+        if (!calls || b->edges[e].side || b->edges[e].target_rip == after)
+            want[nw++] = b->edges[e].target_rip;
+    if (calls)
+        want[nw++] = after;
+    for (int k = 0; k < nw; k++) {
+        uint64_t a = want[k];
+        int dup = a < lo || a >= hi;
+        for (int s = 0; s < *ns && !dup; s++)
+            dup = seen[s] == a;
+        if (dup || *ns >= 96 || *nt >= FN_BLOCKS)
+            continue;
+        seen[(*ns)++] = a;
+        todo[(*nt)++] = a;
+    }
+}
+
+static void fn_fill(OcerzJit *jit, const JitBlock *first)
+{
+    if (!fn_fill_on() || !first || !first->hot || first->n_insns <= 0 || jit->stop_requested || g_place)
+        return;
+    uint64_t base = blk_rip(first), lo = base, hi = base + FN_SPAN;
+    uint64_t seen[96], todo[FN_BLOCKS], next[FN_BLOCKS];
+    int ns = 0, nt = 0, made = 0;
+    seen[ns++] = base;
+    fn_exits(first, lo, hi, seen, &ns, todo, &nt);
+    int pm = g_plain_mem;
+    while (nt && made < FN_BLOCKS && !jit->stop_requested && !jit_space_low(jit)) {
+        for (int i = 1; i < nt; i++)
+            for (int j = i; j > 0 && todo[j - 1] > todo[j]; j--) {
+                uint64_t t = todo[j];
+                todo[j] = todo[j - 1];
+                todo[j - 1] = t;
+            }
+        int nn = 0;
+        for (int i = 0; i < nt && made < FN_BLOCKS; i++) {
+            const JitBlock *b = cache_lookup(jit, todo[i], 0);
+            if (!b && ocerz_addr_readable(todo[i]) && ocerz_addr_readable(todo[i] + 14)) {
+                g_plain_mem = jit_plain_now(jit) || ocerz_dyldapi_memfn(todo[i]);
+                g_xlat_cpu = NULL;
+                g_xlat_ftop = -1;
+                b = translate(jit, todo[i], 0);
+                made++;
+            }
+            fn_exits(b, lo, hi, seen, &ns, next, &nn);
+        }
+        memcpy(todo, next, (size_t)nn * sizeof todo[0]);
+        nt = nn;
+    }
+    g_plain_mem = pm;
 }
 
 static int aot_in(const uint64_t (*rng)[2], int nrng, uint64_t a)
@@ -31374,6 +31721,8 @@ int ocerz_jit_step(struct OcerzVM *vm, OcerzCPU *cpu)
             b = translate(jit, cpu->rip, cpu->mode32);
             g_xlat_ftop = -1;
             g_xlat_cpu = NULL;
+            if (b && !cpu->mode32)
+                fn_fill(jit, b);
             if (b)
                 xlatpage_note(cpu->rip);
             if (g_jl_log > 0 && !b)
