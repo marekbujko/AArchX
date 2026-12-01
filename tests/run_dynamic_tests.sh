@@ -2122,6 +2122,13 @@ if clang -arch x86_64 -O1 -o "$TMP/dtier_hot" tests/dynamic/tier_hot.c 2>/dev/nu
 else
     echo "FAIL dtier_hot (build)"; fail=$((fail+1))
 fi
+# The flags a fault leaves (src/jit.c, build_fault_flag_recipes).  A handler that mends a fault and returns runs
+# the rest of the code in a new block, which reads the flags the fault left; an instruction whose flags the block
+# never formed, a dec whose jz became a cbz on its register, left stale ones, and the branch after a faulting
+# store went the wrong way.  fault_flags sets the flags with each of eleven instructions, stores to a page that
+# is read-only the first time, and then reads and branches on them: Rosetta's flags and paths, in both layouts.
+run_golden_case dfault_flags tests/dynamic/fault_flags.c tests/dynamic/fault_flags.out
+run_low_golden_case dfault_flags_low tests/dynamic/fault_flags.c tests/dynamic/fault_flags.out
 run_low_golden_case dslot_jump_low tests/dynamic/slot_jump.c tests/dynamic/slot_jump.out
 run_low_golden_case dwine_guard_low tests/dynamic/wine_guard.c tests/dynamic/wine_guard.out
 run_low_golden_case dlowstack_disp_low tests/dynamic/lowstack_disp.c tests/dynamic/lowstack_disp.out

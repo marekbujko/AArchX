@@ -929,6 +929,10 @@ enum JitFaultFlagRecipeKind {
     JFF_ADD_INC_RESULT_SRC,
     JFF_SUB_RESULT_SRC,     /* a sub's flags from its result and second operand (nzcv_regen_from_regs) */
     JFF_CMP_OPS,            /* a cmp's from its two operands */
+    JFF_TEST_OPS,           /* a test's from its two operands */
+    JFF_NEG_RESULT,         /* a neg's from its result */
+    JFF_INC_CF0,            /* an inc's or a dec's from its result, when the flags before it were a logic */
+    JFF_DEC_CF0,            /* operation's, whose carry is clear whatever its operands were */
 };
 
 typedef struct JitFaultFlagRecipe {
@@ -22491,16 +22495,6 @@ static int fault_recipe_add_shape(const X86Insn *insn)
     return s->kind == OCERZ_OPK_REG && !s->high8 && s->reg != d->reg;
 }
 
-static int fault_recipe_logic_shape(const X86Insn *insn)
-{
-    if ((insn->op != OCERZ_OP_AND && insn->op != OCERZ_OP_OR &&
-         insn->op != OCERZ_OP_XOR) || insn->lock || insn->nops != 2)
-        return 0;
-    const X86Operand *d = &insn->ops[0];
-    return d->kind == OCERZ_OPK_REG && !d->high8 &&
-           (d->size == 4 || d->size == 8);
-}
-
 static int fault_recipe_matching_inc(const X86Insn *add, const X86Insn *inc)
 {
     const X86Operand *d = &add->ops[0];
@@ -22509,32 +22503,156 @@ static int fault_recipe_matching_inc(const X86Insn *add, const X86Insn *inc)
            inc->ops[0].reg == d->reg && inc->ops[0].size == d->size;
 }
 
+/*
+ * The flags a fault leaves.  A block does not keep the guest's flags current
+ * across every instruction that can fault (that is OCERZ_FAULT_FLAG_BARRIER,
+ * and costs a record at every producer): a producer whose reader was answered
+ * some other way, a dec whose jz became a cbz on its register, leaves none.
+ * A handler that mends the fault and returns runs the rest in a new block,
+ * whose jz reads the flags the fault left: with a store between such a dec
+ * and its jz, the branch went the wrong way.  So every instruction that
+ * touches memory gets a recipe when the registers can still say what the last
+ * instruction to write the flags left: a logic operation's or a neg's result,
+ * a test's or a cmp's operands, an add's or a sub's result and second operand,
+ * an inc's or a dec's result when the carry it keeps is a logic operation's.
+ * The registers must not have been written since.  rsp counts only as what
+ * an add or a sub of a constant moved, a function's own frame: the handler
+ * has the guest's rsp exactly by then, whatever the block's register held.
+ * g_ff_exact says, for each instruction, that a fault at it leaves the right
+ * flags: it has a recipe, or nothing in the block wrote them before it.
+ * g_ff_dead says that nothing reads the flags from that instruction on before
+ * the block has written them all again, so that what a fault leaves in them
+ * cannot matter to the code that runs after it (a guest's own handler still
+ * sees stale ones there, as it always has without the barrier).
+ */
+static uint8_t g_ff_exact[JIT_MAX_BLOCK_INSNS], g_ff_dead[JIT_MAX_BLOCK_INSNS];
+
+static int ff_exact_at(int i) { return g_ff_exact[i] || g_ff_dead[i]; }
+
+static int ff_faultable(const X86Insn *insn)
+{
+    switch (insn->op) {
+    case OCERZ_OP_LEA: case OCERZ_OP_PREFETCH: case OCERZ_OP_CLFLUSH: case OCERZ_OP_NOP:
+        return 0;
+    case OCERZ_OP_PUSH: case OCERZ_OP_POP: case OCERZ_OP_PUSHF: case OCERZ_OP_POPF:
+    case OCERZ_OP_CALL: case OCERZ_OP_RET: case OCERZ_OP_LEAVE:
+    case OCERZ_OP_MOVS: case OCERZ_OP_STOS: case OCERZ_OP_LODS: case OCERZ_OP_SCAS: case OCERZ_OP_CMPS:
+        return 1;
+    default:
+        break;
+    }
+    for (int i = 0; i < insn->nops; i++)
+        if (insn->ops[i].kind == OCERZ_OPK_MEM)
+            return 1;
+    return 0;
+}
+
+static int ff_reg_any(const X86Operand *o)
+{
+    return o->kind == OCERZ_OPK_REG && !o->high8 && (o->size == 4 || o->size == 8) && o->reg <= 15;
+}
+static int ff_reg(const X86Operand *o) { return ff_reg_any(o) && o->reg != OCERZ_RSP; }
+
+/* nothing after insns[from] and before insns[to] writes the register */
+static int ff_intact(const X86Insn *insns, int from, int to, unsigned reg)
+{
+    for (int k = from + 1; k < to; k++)
+        if (insn_may_write_gpr(&insns[k], reg))
+            return 0;
+    return 1;
+}
+
+/* Whether the instruction may write the flags.  The table behind ocerz_flags_defuse errs towards "defines less,
+   uses more", which is the safe side for liveness and the wrong one here: an instruction it does not know, or one
+   that may or may not write them (a shift by cl), is given no definition and every use, and counts as a writer
+   whose flags no register can give back. */
+static int ff_writes_flags(const X86Insn *insn)
+{
+    uint64_t def = 0, use = 0;
+    ocerz_flags_defuse_nofault(insn, &def, &use);
+    return (def & JIT_ARITH_FLAGS) != 0 || (use & JIT_ARITH_FLAGS) == JIT_ARITH_FLAGS;
+}
+
+/* How the flags insns[j] left are rebuilt at a fault of insns[i], or JFF_NONE. */
+static uint8_t ff_recipe_for(const X86Insn *insns, int j, int i)
+{
+    const X86Insn *p = &insns[j];
+    if (p->lock || p->nops < 1)
+        return JFF_NONE;
+    const X86Operand *d = &p->ops[0], *s = p->nops > 1 ? &p->ops[1] : NULL;
+    if ((p->op == OCERZ_OP_ADD || p->op == OCERZ_OP_SUB) && p->nops == 2 && ff_reg_any(d) && d->reg == OCERZ_RSP &&
+        d->size == 8 && s->kind == OCERZ_OPK_IMM && s->size == d->size && ff_intact(insns, j, i, OCERZ_RSP))
+        return p->op == OCERZ_OP_ADD ? JFF_ADD_RESULT_SRC : JFF_SUB_RESULT_SRC;
+    if (!ff_reg(d) || !ff_intact(insns, j, i, d->reg))
+        return JFF_NONE;
+    int rhs = s && s->size == d->size &&
+              (s->kind == OCERZ_OPK_IMM || (ff_reg(s) && ff_intact(insns, j, i, s->reg)));
+    switch (p->op) {
+    case OCERZ_OP_AND: case OCERZ_OP_OR: case OCERZ_OP_XOR:
+        return p->nops == 2 ? JFF_LOGIC_RESULT : JFF_NONE;
+    case OCERZ_OP_TEST:
+        return p->nops == 2 && rhs ? JFF_TEST_OPS : JFF_NONE;
+    case OCERZ_OP_CMP:
+        return p->nops == 2 && rhs ? JFF_CMP_OPS : JFF_NONE;
+    case OCERZ_OP_ADD: case OCERZ_OP_SUB:
+        if (p->nops != 2 || !rhs || (s->kind == OCERZ_OPK_REG && s->reg == d->reg))
+            return JFF_NONE;
+        return p->op == OCERZ_OP_ADD ? JFF_ADD_RESULT_SRC : JFF_SUB_RESULT_SRC;
+    case OCERZ_OP_NEG:
+        return p->nops == 1 ? JFF_NEG_RESULT : JFF_NONE;
+    case OCERZ_OP_INC: case OCERZ_OP_DEC:
+        if (p->nops != 1)
+            return JFF_NONE;
+        for (int m = j - 1; m >= 0; m--)
+            if (ff_writes_flags(&insns[m])) {
+                unsigned op = insns[m].op;
+                if (op != OCERZ_OP_AND && op != OCERZ_OP_OR && op != OCERZ_OP_XOR && op != OCERZ_OP_TEST)
+                    return JFF_NONE;
+                return p->op == OCERZ_OP_INC ? JFF_INC_CF0 : JFF_DEC_CF0;
+            }
+        return JFF_NONE;
+    default:
+        return JFF_NONE;
+    }
+}
+
 static int build_fault_flag_recipes(const X86Insn *insns, int n,
                                     JitFaultFlagRecipe *recipes)
 {
     memset(recipes, 0, (size_t)n * sizeof *recipes);
+    memset(g_ff_exact, 0, sizeof g_ff_exact);
+    memset(g_ff_dead, 0, sizeof g_ff_dead);
+    uint64_t live = JIT_ARITH_FLAGS;    /* whatever follows the block may read them */
+    for (int i = (n < JIT_MAX_BLOCK_INSNS ? n : JIT_MAX_BLOCK_INSNS) - 1; i >= 0; i--) {
+        uint64_t def = 0, use = 0;
+        ocerz_flags_defuse_nofault(&insns[i], &def, &use);
+        live = (use & JIT_ARITH_FLAGS) | (live & ~def);
+        g_ff_dead[i] = (live & JIT_ARITH_FLAGS) == 0;
+    }
     if (g_no_fault_recipes)
         return 0;
-    int found = 0;
-    for (int i = 0; i < n; i++) {
-        if (!fault_recipe_native_mov(&insns[i]))
-            continue;
+    int found = 0, last = -1;
+    for (int i = 0; i < n && i < JIT_MAX_BLOCK_INSNS; i++) {
         JitFaultFlagRecipe r = { JFF_NONE, 0 };
-        if (i >= 2 && fault_recipe_add_shape(&insns[i - 2]) &&
-            fault_recipe_matching_inc(&insns[i - 2], &insns[i - 1])) {
-            r.kind = JFF_ADD_INC_RESULT_SRC;
-            r.producer = (uint8_t)(i - 2);
-        } else if (i >= 1 && fault_recipe_logic_shape(&insns[i - 1])) {
-            r.kind = JFF_LOGIC_RESULT;
-            r.producer = (uint8_t)(i - 1);
-        } else if (i >= 1 && fault_recipe_add_shape(&insns[i - 1])) {
-            r.kind = JFF_ADD_RESULT_SRC;
-            r.producer = (uint8_t)(i - 1);
+        if (last < 0) {
+            g_ff_exact[i] = 1;
+        } else if (ff_faultable(&insns[i])) {
+            if (fault_recipe_native_mov(&insns[i]) && i >= 2 && last == i - 1 && fault_recipe_add_shape(&insns[i - 2]) &&
+                fault_recipe_matching_inc(&insns[i - 2], &insns[i - 1])) {
+                r.kind = JFF_ADD_INC_RESULT_SRC;
+                r.producer = (uint8_t)(i - 2);
+            } else {
+                r.kind = ff_recipe_for(insns, last, i);
+                r.producer = (uint8_t)last;
+            }
+            if (r.kind != JFF_NONE) {
+                recipes[i] = r;
+                found++;
+                g_ff_exact[i] = 1;
+            }
         }
-        if (r.kind != JFF_NONE) {
-            recipes[i] = r;
-            found++;
-        }
+        if (ff_writes_flags(&insns[i]))
+            last = i;
     }
     return found;
 }
@@ -28677,6 +28795,28 @@ void ocerz_jit_fault_recover_flags(const struct OcerzVM *vm,
         cc_src = res;
         cc_dst = src;
         cc_op = ocerz_cc_pack(OCERZ_CC_SUB, size, 0);
+        break;
+    case JFF_TEST_OPS:
+        if (p->op != OCERZ_OP_TEST || p->nops != 2 ||
+            !fault_recipe_rhs(cpu, &p->ops[1], size, &src))
+            return;
+        cc_src = cc_dst = res & src;
+        cc_op = ocerz_cc_pack(OCERZ_CC_LOGIC, size, 0);
+        break;
+    case JFF_NEG_RESULT:
+        if (p->op != OCERZ_OP_NEG)
+            return;
+        cc_src = 0;
+        cc_dst = ocerz_trunc((uint64_t)0 - res, size);
+        cc_op = ocerz_cc_pack(OCERZ_CC_SUB, size, 0);
+        break;
+    case JFF_INC_CF0:
+    case JFF_DEC_CF0:
+        if (p->op != (recipe.kind == JFF_INC_CF0 ? OCERZ_OP_INC : OCERZ_OP_DEC))
+            return;
+        cc_src = 0;
+        cc_dst = res;
+        cc_op = ocerz_cc_pack(recipe.kind == JFF_INC_CF0 ? OCERZ_CC_INC : OCERZ_CC_DEC, size, 0);
         break;
     case JFF_ADD_INC_RESULT_SRC: {
         if (p->op != OCERZ_OP_ADD || p->nops != 2 ||
