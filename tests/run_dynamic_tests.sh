@@ -1221,6 +1221,8 @@ run_file_case dlane_fault_guard tests/dynamic/lane_fault_guard.c 'OK' -Wl,-no_pi
 run_file_case dsmc_io tests/dynamic/smc_io.c 'OK'
 run_file_case dsmc_high tests/dynamic/smc_high.c 'OK'
 run_file_case dsmc_ras tests/dynamic/smc_ras.c 'OK'
+# rewritten code reached through a branch on one bit (tbz, tbnz), which the unlinking did not read
+run_file_case dsmc_tbz tests/dynamic/smc_tbz.c 'OK'
 run_file_case dpsc_call_retire tests/dynamic/psc_call_retire.c 'OK'
 run_file_case dsmc_chain tests/dynamic/smc_chain.c 'OK'
 # every chain through a veneer, as far targets are chained in a big process
@@ -1232,6 +1234,7 @@ run_golden_case dxlive_self_veneer tests/dynamic/xlive_self.c tests/dynamic/xliv
 unset OCERZ_FORCE_VENEER
 run_low_golden_case dsmc_ras_low tests/dynamic/smc_ras.c tests/dynamic/smc_ras.out
 run_low_golden_case dsmc_chain_low tests/dynamic/smc_chain.c tests/dynamic/smc_chain.out
+run_low_golden_case dsmc_tbz_low tests/dynamic/smc_tbz.c tests/dynamic/smc_tbz.out
 run_file_case dtc_policy tests/dynamic/tc_policy.c 'OK'
 run_low_golden_case dtc_policy_low tests/dynamic/tc_policy.c tests/dynamic/tc_policy.out
 run_file_case dbyte_atomics tests/dynamic/byte_atomics.c 'OK'
@@ -2094,6 +2097,7 @@ tier_rerun "$TMP/dcallret_fault_low/dcallret_fault_low" tests/guest/expect/callr
 tier_rerun "$TMP/dfault_link_low/dfault_link_low" tests/guest/expect/fault_link.out
 tier_rerun "$TMP/dsmc_ras_low/dsmc_ras_low" tests/dynamic/smc_ras.out
 tier_rerun "$TMP/dsmc_chain_low/dsmc_chain_low" tests/dynamic/smc_chain.out
+tier_rerun "$TMP/dsmc_tbz_low/dsmc_tbz_low" tests/dynamic/smc_tbz.out
 tier_rerun "$TMP/dx87_arith" tests/dynamic/x87_arith.out
 if clang -arch x86_64 -O1 -o "$TMP/dtier_hot" tests/dynamic/tier_hot.c 2>/dev/null &&
    clang -arch x86_64 -O1 -Itests/guest -o "$TMP/dtier_hot_low" tests/dynamic/tier_hot.c \

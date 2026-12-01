@@ -29494,6 +29494,12 @@ static uint32_t *branch_word_target(uint32_t *site, uint32_t w)
         off = ((int64_t)(int32_t)(((w >> 5) & 0x7FFFFu) << 13) >> 13) * 4;
         return (uint32_t *)((uint8_t *)site + off);
     }
+    /* tbz and tbnz: chain_cond_short links them too (a jcc on one bit), and one this did not read was never
+       cut, so the block it led to went on running after it was retired */
+    if ((w & 0x7E000000u) == 0x36000000u) {
+        off = ((int64_t)(int32_t)(((w >> 5) & 0x3FFFu) << 18) >> 18) * 4;
+        return (uint32_t *)((uint8_t *)site + off);
+    }
     return 0;
 }
 
