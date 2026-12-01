@@ -17,9 +17,6 @@
   <img alt="version" src="https://img.shields.io/badge/version-1.0.6-green.svg">
 </p>
 
-> [!WARNING]
-> AArchX is experimental. Do not use it for production workloads.
-
 AArchX takes an x86-64 macOS program, translates its machine code to arm64 and
 runs it, the job Rosetta 2 does. Everything in between is its own: the Mach-O
 loader, the x86 decoder, an interpreter, an arm64 JIT, a dynamic linker and the
