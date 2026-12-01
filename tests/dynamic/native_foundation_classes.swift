@@ -5,8 +5,8 @@
 // __SwiftNativeNS*Base roots sit under Foundation's classes and the guest's own lookups by name
 // find the guest's classes.
 // Every string handed to Foundation is built at run time and is longer than fifteen bytes, so it
-// stays guest storage: Swift bridges a long literal, and Foundation answers a short string, with a
-// tagged pointer, which is a separate problem.
+// stays guest storage: Foundation answers a short string with a tagged pointer, which is a
+// separate problem, and native_foundation_literal covers literals.
 
 import Foundation
 
