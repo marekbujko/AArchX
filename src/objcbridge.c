@@ -308,7 +308,23 @@
  * make the native call.  _objc_realizeClassFromSwift also takes the address the
  * class was known at before, and that is passed on only when the class had
  * been defined already: one prepared just now was never known to the native
- * runtime at any address.
+ * runtime at any address.  A class either special registers is checked for a
+ * native twin of the same name afterwards, as an image's classes are.
+ *
+ * The guest's lookups of a class by name, objc_getClass, objc_lookUpClass,
+ * objc_getRequiredClass, objc_getMetaClass and Foundation's NSClassFromString,
+ * go through one function, ob_class_by_name, which decides two things in
+ * turn.  A class g_ob_hidden_classes names is not there for the guest: the
+ * lookups answer nil for it, and objc_getRequiredClass, which libobjc ends the
+ * process in when the class is missing, stops it by name.  NSClassFromString
+ * takes an NSString, so its answer is checked by the class's name after the
+ * call instead of its argument before.  Any other answer is the native one,
+ * except that a native class is swapped for the guest class of the same name
+ * when src/objcclass.c has recorded one, because the native runtime keeps the
+ * native Swift runtime's class for every name the two runtimes share.
+ * class_setSuperclass, with which the guest runtime moves its
+ * __SwiftNativeNS*Base classes under Foundation's, retires every cached send
+ * signature, since a method a class inherited may now come from elsewhere.
  *
  * objc_opt_self, objc_opt_class, objc_alloc, objc_alloc_init,
  * objc_allocWithZone and every plain send make sure the receiver's class is
@@ -330,9 +346,8 @@
  * same 64-bit header word, so a native retain, or a release that does not
  * reach zero, is already the right one.
  *
- * objc_lookUpClass and objc_getClass are specials that cross unchanged except
- * for the classes g_ob_hidden_classes names, which they answer with nil.  The
- * Swift runtime bridges a string literal to an NSString by asking
+ * The one hidden class is NSIndirectTaggedPointerString.  The Swift runtime
+ * bridges a string literal to an NSString by asking
  * NSIndirectTaggedPointerString, found by name, for
  * +newIndirectTaggedNSStringWithConstantNullTerminatedASCIIBytes_:length_:,
  * and the native class makes an arm64 tagged pointer even with
@@ -3643,12 +3658,15 @@ int ocerz_objc_realizeClassFromSwift(struct OcerzVM *vm, OcerzCPU *cpu)
     uint64_t cls = cpu->gpr[OCERZ_RDI], previously = cpu->gpr[OCERZ_RSI];
     void *fn = ob_need(&g_ob_realizeClassFromSwift);
     int known = cls ? ocerz_objcbridge_prepare_class(cls) : 1;
+    uint64_t ro = known ? 0 : ocerz_objcbridge_unrealized_ro(cls);
     struct OcerzBridgeFrame outer;
     ocerz_bridge_raise(&outer, OCERZ_OBJC_LIBOBJC, "__objc_realizeClassFromSwift", "p(pp)", fn);
     void *got = ((void *(*)(void *, void *))fn)(cls ? ocerz_g2h(cls) : NULL,
                                                known && previously ? ocerz_g2h(previously) : NULL);
     atomic_fetch_add(&g_ob_generation, 1);
     ocerz_bridge_lower(&outer);
+    if (got && ro)
+        ocerz_objcbridge_note_twin(cls, ro);
     ob_return(cpu, got ? ocerz_h2g(got) : 0);
     return ob_settle(vm, cpu);
 }
@@ -3657,14 +3675,98 @@ int ocerz_objc_readClassPair(struct OcerzVM *vm, OcerzCPU *cpu)
 {
     uint64_t cls = cpu->gpr[OCERZ_RDI], info = cpu->gpr[OCERZ_RSI];
     void *fn = ob_need(&g_ob_readClassPair);
-    if (cls)
-        ocerz_objcbridge_prepare_class(cls);
+    int known = cls ? ocerz_objcbridge_prepare_class(cls) : 1;
+    uint64_t ro = known ? 0 : ocerz_objcbridge_unrealized_ro(cls);
     struct OcerzBridgeFrame outer;
     ocerz_bridge_raise(&outer, OCERZ_OBJC_LIBOBJC, "_objc_readClassPair", "p(pp)", fn);
     void *got = ((void *(*)(void *, void *))fn)(cls ? ocerz_g2h(cls) : NULL, info ? ocerz_g2h(info) : NULL);
     atomic_fetch_add(&g_ob_generation, 1);
     ocerz_bridge_lower(&outer);
+    if (got && ro)
+        ocerz_objcbridge_note_twin(cls, ro);
     ob_return(cpu, got ? ocerz_h2g(got) : 0);
+    return ob_settle(vm, cpu);
+}
+
+static const char *const g_ob_hidden_classes[] = {
+    "NSIndirectTaggedPointerString",
+};
+
+static int ob_class_is_hidden(const char *name)
+{
+    for (size_t k = 0; name && k < sizeof g_ob_hidden_classes / sizeof g_ob_hidden_classes[0]; k++)
+        if (strcmp(name, g_ob_hidden_classes[k]) == 0)
+            return 1;
+    return 0;
+}
+
+enum { OB_BY_NAME, OB_BY_NAME_REQUIRED, OB_BY_NSSTRING };
+
+static int ob_class_by_name(struct OcerzVM *vm, OcerzCPU *cpu, ObSym *s, const char *lib, const char *export, int kind)
+{
+    uint64_t arg = cpu->gpr[OCERZ_RDI];
+    const char *name = kind != OB_BY_NSSTRING && arg ? (const char *)ocerz_g2h(arg) : NULL;
+    if (ob_class_is_hidden(name)) {
+        if (kind == OB_BY_NAME_REQUIRED)
+            ob_stop("%s(\"%s\"): the class is hidden from the guest, so it is missing, and a missing required"
+                    " class stops the process as libobjc stops it", export + 1, name);
+        ob_return(cpu, 0);
+        return ob_settle(vm, cpu);
+    }
+    void *fn = ob_need(s);
+    struct OcerzBridgeFrame outer;
+    ocerz_bridge_raise(&outer, lib, export, "p(p)", fn);
+    void *cls = ((void *(*)(void *))fn)(arg ? ocerz_g2h(arg) : NULL);
+    ocerz_bridge_lower(&outer);
+    if (cls && kind == OB_BY_NSSTRING && ob_class_is_hidden(ob_class_getName(cls)))
+        cls = NULL;
+    uint64_t twin = cls ? ocerz_objcbridge_guest_twin(cls) : 0;
+    ob_return(cpu, twin ? twin : cls ? ocerz_h2g(cls) : 0);
+    return ob_settle(vm, cpu);
+}
+
+int ocerz_objc_getClass(struct OcerzVM *vm, OcerzCPU *cpu)
+{
+    return ob_class_by_name(vm, cpu, &g_ob_getClass, OCERZ_OBJC_LIBOBJC, "_objc_getClass", OB_BY_NAME);
+}
+
+int ocerz_objc_lookUpClass(struct OcerzVM *vm, OcerzCPU *cpu)
+{
+    return ob_class_by_name(vm, cpu, &g_ob_lookUpClass, OCERZ_OBJC_LIBOBJC, "_objc_lookUpClass", OB_BY_NAME);
+}
+
+int ocerz_objc_getRequiredClass(struct OcerzVM *vm, OcerzCPU *cpu)
+{
+    static ObSym fn = OB_SYM(OCERZ_OBJC_LIBOBJC, "objc_getRequiredClass");
+    return ob_class_by_name(vm, cpu, &fn, OCERZ_OBJC_LIBOBJC, "_objc_getRequiredClass", OB_BY_NAME_REQUIRED);
+}
+
+int ocerz_objc_getMetaClass(struct OcerzVM *vm, OcerzCPU *cpu)
+{
+    static ObSym fn = OB_SYM(OCERZ_OBJC_LIBOBJC, "objc_getMetaClass");
+    return ob_class_by_name(vm, cpu, &fn, OCERZ_OBJC_LIBOBJC, "_objc_getMetaClass", OB_BY_NAME);
+}
+
+int ocerz_objc_NSClassFromString(struct OcerzVM *vm, OcerzCPU *cpu)
+{
+    static ObSym fn = OB_SYM(OCERZ_OBJC_FOUNDATION, "NSClassFromString");
+    return ob_class_by_name(vm, cpu, &fn, OCERZ_OBJC_FOUNDATION, "_NSClassFromString", OB_BY_NSSTRING);
+}
+
+int ocerz_objc_class_setSuperclass(struct OcerzVM *vm, OcerzCPU *cpu)
+{
+    static ObSym fn = OB_SYM(OCERZ_OBJC_LIBOBJC, "class_setSuperclass");
+    uint64_t cls = cpu->gpr[OCERZ_RDI], super = cpu->gpr[OCERZ_RSI];
+    void *set = ob_need(&fn);
+    struct OcerzBridgeFrame outer;
+    ocerz_bridge_raise(&outer, OCERZ_OBJC_LIBOBJC, "_class_setSuperclass", "p(pp)", set);
+    void *old = ((void *(*)(void *, void *))set)(cls ? ocerz_g2h(cls) : NULL, super ? ocerz_g2h(super) : NULL);
+    atomic_fetch_add(&g_ob_generation, 1);
+    ocerz_bridge_lower(&outer);
+    if (ob_logging())
+        fprintf(stderr, "ocerz: OBJCLOG[%d] class_setSuperclass %s -> %s\n", (int)getpid(),
+                cls ? ob_class_getName(ocerz_g2h(cls)) : "nil", super ? ob_class_getName(ocerz_g2h(super)) : "nil");
+    ob_return(cpu, old ? ocerz_h2g(old) : 0);
     return ob_settle(vm, cpu);
 }
 
@@ -3791,41 +3893,6 @@ static int ob_object_call(struct OcerzVM *vm, OcerzCPU *cpu, ObSym *s, const cha
 int ocerz_objc_opt_self(struct OcerzVM *vm, OcerzCPU *cpu)
 {
     return ob_object_call(vm, cpu, &g_ob_opt_self, "_objc_opt_self");
-}
-
-static const char *const g_ob_hidden_classes[] = {
-    "NSIndirectTaggedPointerString",
-};
-
-static int ob_class_is_hidden(const char *name)
-{
-    for (size_t k = 0; k < sizeof g_ob_hidden_classes / sizeof g_ob_hidden_classes[0]; k++)
-        if (strcmp(name, g_ob_hidden_classes[k]) == 0)
-            return 1;
-    return 0;
-}
-
-static int ob_class_by_name(struct OcerzVM *vm, OcerzCPU *cpu, ObSym *s, const char *export)
-{
-    uint64_t a = cpu->gpr[OCERZ_RDI];
-    const char *name = a ? ocerz_g2h(a) : NULL;
-    void *fn = ob_need(s);
-    struct OcerzBridgeFrame outer;
-    ocerz_bridge_raise(&outer, OCERZ_OBJC_LIBOBJC, export, "p(p)", fn);
-    void *cls = name && !ob_class_is_hidden(name) ? ((void *(*)(const char *))fn)(name) : NULL;
-    ocerz_bridge_lower(&outer);
-    ob_return(cpu, cls ? ocerz_h2g(cls) : 0);
-    return ob_settle(vm, cpu);
-}
-
-int ocerz_objc_lookUpClass(struct OcerzVM *vm, OcerzCPU *cpu)
-{
-    return ob_class_by_name(vm, cpu, &g_ob_lookUpClass, "_objc_lookUpClass");
-}
-
-int ocerz_objc_getClass(struct OcerzVM *vm, OcerzCPU *cpu)
-{
-    return ob_class_by_name(vm, cpu, &g_ob_getClass, "_objc_getClass");
 }
 
 int ocerz_objc_opt_class(struct OcerzVM *vm, OcerzCPU *cpu)

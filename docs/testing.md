@@ -75,8 +75,11 @@ calls Concurrency's sleeps go through, a minimal `import Dispatch`
 program whose `libswiftDispatch.dylib` runs as guest code, and, with
 `OCERZ_SWIFT_FOUNDATION_OVERLAY=1`, a minimal `import Foundation` program whose
 NSString, `Data` and `Date` Swift overlay calls run through
-`libswiftFoundation.dylib` as guest code, and one that bridges string literals
-to `NSString`, run twenty times because the failure it pins came at random. They need the
+`libswiftFoundation.dylib` as guest code, one that hands native Foundation
+strings, arrays, sets and dictionaries the guest's Swift runtime made, which
+native Foundation must take for the `NSString`, `NSArray`, `NSSet` and
+`NSDictionary` they are, and one that bridges string literals to `NSString`,
+run twenty times because the failure it pins came at random. They need the
 guest Swift and C++ runtimes (`make guest-swift`, `make guest-cxx`), and the
 overlay suite also needs `make guest-swift-overlays`; each skips without its
 guest libraries.

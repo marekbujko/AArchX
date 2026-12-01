@@ -437,11 +437,22 @@
 # calls the guest's function for every guest image instead, the ones loaded
 # already and each one a dlopen loads later (src/dyld.c).
 # objc_addLoadImageFunc2 stays a stub.  objc_readClassPair and
-# _objc_realizeClassFromSwift register a class the Swift runtime has built while
-# running, and are special so that ocerz prepares the class before the native
-# runtime reads it (src/objcbridge.c).  _objc_init, _objc_map_images
-# and _objc_load_image are dyld's own entry points into the runtime.  The SDK's
-# libobjc exports no map_images, load_images or unmap_image under those names.
+# _objc_realizeClassFromSwift register a class the Swift runtime has built
+# while running, and are special so that ocerz prepares the class before the
+# native runtime reads it (src/objcbridge.c).  objc_getClass, objc_lookUpClass,
+# objc_getRequiredClass, objc_getMetaClass and Foundation's NSClassFromString
+# are special because a guest Swift runtime defines classes the native one
+# already has under the same names, and the native runtime answers a name with
+# the native class; the guest is answered with its own class instead
+# (src/objcclass.c).  They also keep from the guest the native classes whose
+# methods make arm64 tagged pointers on request: the Swift runtime asks
+# NSIndirectTaggedPointerString for one to bridge every string literal
+# (src/objcbridge.c, the Swift runtime).  class_setSuperclass is special so that
+# the cached message signatures are retired after the guest's runtime moves its
+# string, array, dictionary and set bases under Foundation's
+# classes.  _objc_init, _objc_map_images and _objc_load_image are dyld's own
+# entry points into the runtime.  The SDK's libobjc exports no map_images,
+# load_images or unmap_image under those names.
 # objc_setEnumerationMutationHandler takes a function the rules can carry as a
 # callback, so it crosses.
 #
@@ -1190,6 +1201,11 @@ special _objc_setHook_lazyClassNamer objc_setHook_lazyClassNamer
 special _objc_addLoadImageFunc objc_addLoadImageFunc
 special _objc_readClassPair objc_readClassPair
 special __objc_realizeClassFromSwift objc_realizeClassFromSwift
+special _objc_getClass objc_getClass
+special _objc_lookUpClass objc_lookUpClass
+special _objc_getRequiredClass objc_getRequiredClass
+special _objc_getMetaClass objc_getMetaClass
+special _class_setSuperclass class_setSuperclass
 stub __objc_init override
 stub __objc_map_images override
 stub __objc_load_image override
@@ -1235,12 +1251,6 @@ fn _objc_opt_isKindOfClass objc_opt_isKindOfClass b(pp)
 fn _objc_opt_new objc_opt_new p(p)
 fn _objc_opt_respondsToSelector objc_opt_respondsToSelector b(pp)
 special _objc_opt_self objc_opt_self
-# Looking a class up by name crosses as it is, except that the guest is not
-# shown the native classes whose methods make arm64 tagged pointers on request:
-# the Swift runtime asks NSIndirectTaggedPointerString for one to bridge every
-# string literal (src/objcbridge.c, the Swift runtime).
-special _objc_lookUpClass objc_lookUpClass
-special _objc_getClass objc_getClass
 special _objc_release objc_release
 fn _objc_retain objc_retain p(p)
 fn _objc_retainAutorelease objc_retainAutorelease p(p)
@@ -1275,6 +1285,7 @@ special _NSLog NSLog
 special _NSLogv NSLogv
 special __NSDictionaryOfVariableBindings dictionary_of_variable_bindings
 special _NSGetUncaughtExceptionHandler NSGetUncaughtExceptionHandler
+special _NSClassFromString NSClassFromString
 # NSCreateMapTable and NSCreateHashTable take their callback structures by
 # value (src/bridge.c, br_ns_create_map_table).
 special _NSCreateMapTable ns_create_map_table

@@ -132,6 +132,42 @@
  * first time a special or a send hands it, or an object of it, to the native
  * runtime (src/objcbridge.c).
  *
+ * Two Swift runtimes share the process.  Native Foundation loads the native
+ * libswiftCore and the guest brings its own, and both define the same
+ * Objective-C classes: Swift._SwiftObject, the string, array, dictionary and
+ * set storage, __SwiftValue and the __SwiftNativeNS*Base roots, 42 in all, and
+ * libswiftDispatch's work item and fourteen of the Foundation overlay's besides.
+ * Each pair has to stay two classes, because the Swift metadata around each is
+ * its own runtime's, x86 code on one side and arm64 on the other.
+ * objc_readClassPair registers the guest's copy, prints that the class is
+ * implemented in both places, and keeps answering the native class for its
+ * name.  That is right for native code and wrong for the guest.  The guest
+ * runtime's swift_stdlib_connectNSBaseClasses looks up __SwiftNativeNSStringBase
+ * and its five siblings and NSString and the other Foundation roots with
+ * objc_lookUpClass, and moves each base from NSObject to under its root with
+ * class_setSuperclass.  It moved the native bases instead, so a guest string
+ * reached native Foundation as an NSObject with no
+ * stringByReplacingOccurrencesOfString:withString:, and a guest array failed
+ * NSArray's own type check.  So once objc_readClassPair has registered a guest
+ * class, oc_note_twin asks the native runtime for the class of that name, and
+ * when the answer is a native class it records the pair, and the pair of
+ * metaclasses; the guest's objc_getClass, objc_lookUpClass,
+ * objc_getRequiredClass, objc_getMetaClass and NSClassFromString then answer the
+ * guest's class where the native runtime answered its twin
+ * (ocerz_objcbridge_guest_twin, src/objcbridge.c).  The name was just
+ * registered, so the lookup cannot miss and never reaches the guest's getClass
+ * hook while the definitions' lock is held, and the table has a lock of its
+ * own, so a guest's lookup never waits for a class being defined.  The guest
+ * runtime calls swift_stdlib_connectNSBaseClasses lazily from its own bridging
+ * code, but the Foundation overlay is a Swift 5.0 build whose inlined array
+ * bridging predates that call, and on a Mac other Swift code in the process
+ * has always made it first.  So the +load runners call it once, as guest code,
+ * as soon as the guest libswiftCore is loaded and the +load methods have run,
+ * before any initializer.  The "implemented in both" lines still print: renaming either
+ * copy would change what class_getName answers.  What they warn of is now
+ * left only where native code looks one of these classes up by name and is
+ * handed a guest object of it, which does not match.
+ *
  * The last difference is the end of an object's life.  Both runtimes keep a
  * Swift object's reference count in the same 64-bit header word, and the
  * native libobjc passes a Swift object's retains and releases to the native
@@ -234,7 +270,8 @@
  * and initializers, dependencies first.  A plug-in whose class subclasses a class
  * of the main executable finds it defined, because the main image was defined
  * before main ran.  OCERZ_OBJCLOG prints each class, category, protocol and method as it is
- * defined, each method that cannot cross, and each +load as it runs.
+ * defined, each method that cannot cross, each +load as it runs, and each guest
+ * class that has a native twin.
  */
 #include "ocerz/objcbridge.h"
 #include "ocerz/abi.h"
@@ -289,6 +326,7 @@ static OcSym g_oc_sel_getName = OC_SYM("sel_getName");
 static OcSym g_oc_object_getClass = OC_SYM("object_getClass");
 static OcSym g_oc_class_getName = OC_SYM("class_getName");
 static OcSym g_oc_class_getSuperclass = OC_SYM("class_getSuperclass");
+static OcSym g_oc_objc_lookUpClass = OC_SYM("objc_lookUpClass");
 static OcSym g_oc_class_isMetaClass = OC_SYM("class_isMetaClass");
 static OcSym g_oc_class_replaceMethod = OC_SYM("class_replaceMethod");
 static OcSym g_oc_class_addProtocol = OC_SYM("class_addProtocol");
@@ -771,6 +809,9 @@ static OcMap g_oc_classes;
 static OcMap g_oc_protocols;
 static OcMap g_oc_skipped;
 static OcMap g_oc_deferred;
+static OcMap g_oc_twins;
+static pthread_mutex_t g_oc_twin_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int g_oc_twin_count;
 static OcLoad *g_oc_loads;
 static size_t g_oc_loads_n, g_oc_loads_cap;
 static uint64_t g_oc_defining;
@@ -1145,6 +1186,60 @@ static void oc_record(uint64_t addr, uint64_t meta, uint64_t load, const char *n
     oc_map_put(&g_oc_classes, addr, (uint64_t)(uintptr_t)d);
 }
 
+static void oc_note_twin(uint64_t addr, uint64_t meta, uint64_t ro)
+{
+    const char *name = ro ? oc_str(oc_word(ro + 24)) : NULL;
+    if (!name || !*name)
+        return;
+    void *cls = ocerz_g2h(addr);
+    void *named = ((void *(*)(const char *))oc_need(&g_oc_objc_lookUpClass))(name);
+    uint64_t native = (uint64_t)(uintptr_t)named;
+    if (!named || named == cls || ocerz_host_in_guest_reservation(named))
+        return;
+    void *native_meta = oc_object_getClass(named);
+    pthread_mutex_lock(&g_oc_twin_lock);
+    int first = oc_map_find(&g_oc_twins, native) == NULL;
+    if (first) {
+        oc_map_put(&g_oc_twins, native, addr);
+        if (native_meta && meta)
+            oc_map_put(&g_oc_twins, (uint64_t)(uintptr_t)native_meta, meta);
+        atomic_fetch_add(&g_oc_twin_count, 1);
+    }
+    pthread_mutex_unlock(&g_oc_twin_lock);
+    if (first && oc_logging())
+        fprintf(stderr, "ocerz: OBJCLOG[%d] guest class %s at %#llx has a native twin of the same name at %p,"
+                        " and the guest's own lookups of that name answer the guest's class\n",
+                (int)getpid(), name, (unsigned long long)addr, named);
+}
+
+uint64_t ocerz_objcbridge_unrealized_ro(uint64_t cls)
+{
+    OcerzObjcClass c;
+    OcerzObjcRo ro;
+    if (!cls || !oc_is_guest(cls) || ocerz_objc_read_class(cls, &c) != OCERZ_OBJC_OK || !c.ro ||
+        ocerz_objc_read_ro(c.ro, &ro) != OCERZ_OBJC_OK || (ro.flags & (OC_RO_FUTURE | OC_RO_REALIZED)))
+        return 0;
+    return c.ro;
+}
+
+void ocerz_objcbridge_note_twin(uint64_t cls, uint64_t ro)
+{
+    OcerzObjcClass c;
+    if (cls && ro && ocerz_objc_read_class(cls, &c) == OCERZ_OBJC_OK)
+        oc_note_twin(cls, c.isa, ro);
+}
+
+uint64_t ocerz_objcbridge_guest_twin(const void *native)
+{
+    if (!native || !atomic_load(&g_oc_twin_count))
+        return 0;
+    pthread_mutex_lock(&g_oc_twin_lock);
+    uint64_t *twin = oc_map_find(&g_oc_twins, (uint64_t)(uintptr_t)native);
+    uint64_t guest = twin ? *twin : 0;
+    pthread_mutex_unlock(&g_oc_twin_lock);
+    return guest;
+}
+
 static int oc_read_pair(uint64_t addr, OcerzObjcClass *c, OcerzObjcRo *ro, OcerzObjcClass *mc, OcerzObjcRo *mro)
 {
     return ocerz_objc_read_class(addr, c) == OCERZ_OBJC_OK && ocerz_objc_read_ro(c->ro, ro) == OCERZ_OBJC_OK &&
@@ -1212,6 +1307,7 @@ static void oc_define_class(uint64_t addr, uint32_t image_flags)
                 (unsigned long long)addr, got);
 
     oc_record(addr, c.isa, load, name);
+    oc_note_twin(addr, c.isa, c.ro);
     if (oc_logging())
         fprintf(stderr, "ocerz: OBJCLOG[%d] define %sclass %s at %#llx, superclass %s, %u bytes\n", (int)getpid(),
                 c.swift ? "Swift " : root ? "root " : "", name, (unsigned long long)addr,
@@ -1263,6 +1359,7 @@ static void oc_late_define_locked(uint64_t addr, int depth)
         oc_stop("the native runtime would not read guest class %s at %#llx when it was first used"
                 " (objc_readClassPair gave %p)", name, (unsigned long long)addr, got);
     oc_record(addr, c.isa, 0, name);
+    oc_note_twin(addr, c.isa, c.ro);
     if (oc_logging())
         fprintf(stderr, "ocerz: OBJCLOG[%d] define %sclass %s at %#llx when first used, superclass %s, %u bytes\n",
                 (int)getpid(), c.swift ? "Swift " : "", name, (unsigned long long)addr,
@@ -1656,6 +1753,22 @@ static int oc_run_load_list(struct OcerzVM *vm, const OcLoad *loads, size_t n, u
     return ran;
 }
 
+static _Atomic int g_oc_swift_bases_connected;
+
+static void oc_connect_swift_bases(struct OcerzVM *vm, uint64_t stack_top)
+{
+    if (atomic_load(&g_oc_swift_bases_connected) || vm->exited)
+        return;
+    uint64_t fn = ocerz_dyld_native_image_export("/usr/lib/swift/libswiftCore.dylib",
+                                                 "_swift_stdlib_connectNSBaseClasses");
+    if (!fn || !ocerz_host_in_guest_reservation(ocerz_g2h(fn)) || atomic_exchange(&g_oc_swift_bases_connected, 1))
+        return;
+    if (oc_logging())
+        fprintf(stderr, "ocerz: OBJCLOG[%d] swift_stdlib_connectNSBaseClasses at %#llx runs now\n", (int)getpid(),
+                (unsigned long long)fn);
+    ocerz_vm_call(vm, fn, NULL, 0, stack_top);
+}
+
 int ocerz_objcbridge_run_loads(struct OcerzVM *vm, uint64_t stack_top)
 {
     int ran = 0;
@@ -1668,6 +1781,7 @@ int ocerz_objcbridge_run_loads(struct OcerzVM *vm, uint64_t stack_top)
         pthread_mutex_unlock(&g_oc_lock);
         if (!n) {
             free(loads);
+            oc_connect_swift_bases(vm, stack_top);
             return ran;
         }
         ran += oc_run_load_list(vm, loads, n, stack_top);
@@ -1693,5 +1807,6 @@ int ocerz_objcbridge_run_image_loads(struct OcerzVM *vm, const uint8_t *mh, uint
     pthread_mutex_unlock(&g_oc_lock);
     int ran = n ? oc_run_load_list(vm, mine, n, stack_top) : 0;
     free(mine);
+    oc_connect_swift_bases(vm, stack_top);
     return ran;
 }

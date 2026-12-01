@@ -6,8 +6,10 @@
 # same sources are compiled for x86_64 and arm64, and the x86_64 builds under
 # -native must match the arm64 builds' output under both engines; the
 # Foundation fixture also checks that unset, empty and 0 values still refuse
-# it with exit 71.  Each
-# fixture skips separately when its own guest libraries are absent.
+# it with exit 71.  native_foundation_classes hands the guest Swift runtime's
+# own string, array, set and dictionary objects to native Foundation, which
+# must treat them as the NSString, NSArray, NSSet and NSDictionary they are.
+# Each fixture skips separately when its own guest libraries are absent.
 #
 # native_foundation_literal bridges string literals to NSString, which the
 # guest runtime once did through an arm64 tagged pointer that x86_64 Swift
@@ -31,7 +33,7 @@ if ! command -v swiftc > /dev/null; then
 fi
 work=$(mktemp -d /tmp/ocerz-native-swift-overlay.XXXXXX)
 ran=0
-for test in native_dispatch_overlay native_foundation_overlay native_foundation_literal; do
+for test in native_dispatch_overlay native_foundation_overlay native_foundation_classes native_foundation_literal; do
     overlay=()
     jit_runs=1
     interpreter_runs=1
@@ -40,7 +42,7 @@ for test in native_dispatch_overlay native_foundation_overlay native_foundation_
             marker='guest override /usr/lib/swift/libswiftDispatch.dylib'
             need="$common usr/lib/swift/libswiftDispatch.dylib usr/lib/swift/libswiftDarwin.dylib usr/lib/swift/libswiftObjectiveC.dylib"
             ;;
-        native_foundation_overlay|native_foundation_literal)
+        native_foundation_overlay|native_foundation_classes|native_foundation_literal)
             [ "$test" = native_foundation_literal ] && jit_runs=20 && interpreter_runs=5
             marker='guest override /usr/lib/swift/libswiftFoundation.dylib'
             need="$common usr/lib/swift/libswiftFoundation.dylib usr/lib/swift/libswiftCoreFoundation.dylib usr/lib/swift/libswiftCoreGraphics.dylib usr/lib/swift/libswiftIOKit.dylib usr/lib/swift/libswiftDispatch.dylib usr/lib/swift/libswiftDarwin.dylib usr/lib/swift/libswiftObjectiveC.dylib"
