@@ -2289,6 +2289,25 @@ static int native_check_report(const char *path)
     return count[5] || g_native_miss_dropped ? 71 : count[3] || count[4] ? 1 : 0;
 }
 
+/* A cache library that re-exports a synthesized one re-exports its Swift half with it.  libswiftFoundation is
+   the case: a program built for a macOS from before Foundation took its overlay in names that library for
+   Data, and all the cache's copy still holds of it is the re-export of Foundation. */
+static uint64_t reexported_half_resolve(OcerzCache *cache, DynImage *dep, const char *name, int *found)
+{
+    const uint8_t *mh = dep->slice;
+    uint32_t ncmds = rd32(mh + 16);
+    const uint8_t *lc = mh + sizeof(struct mach_header_64);
+    for (uint32_t i = 0; i < ncmds; i++, lc += rd32(lc + 4)) {
+        if (rd32(lc) != LC_REEXPORT_DYLIB)
+            continue;
+        DynImage *half = cacheguest_half(cache, dimg_find_by_install_name((const char *)(lc + rd32(lc + 8))));
+        uint64_t value = half ? ocerz_image_self_resolve_ex(half, name, found) : 0;
+        if (*found)
+            return value;
+    }
+    return 0;
+}
+
 static uint64_t resolve_import(OcerzCache *cache, DynImage *img, const char *name,
                                int libord, int weak)
 {
@@ -2329,6 +2348,8 @@ static uint64_t resolve_import(OcerzCache *cache, DynImage *img, const char *nam
                 }
                 virtual_dep = ocerz_mode == OCERZ_MODE_NATIVE && ocerz_vdylib_have(tgt);
             }
+            if (dep && !found && dep->cache_image && is_swift_name(name))
+                value = reexported_half_resolve(cache, dep, name, &found);
             if (!found && !dep && tgt[0] != '@')
                 value = ocerz_cache_resolve_in_image(cache, tgt, name, &found);
         }

@@ -23,6 +23,12 @@
 # here on Apple's runtime instead: the language, and the end of an object's life
 # with the last release coming from a natively drained pool.
 #
+# native_cache_data_overlay is built for macOS 11, where the linker still names
+# /usr/lib/swift/libswiftFoundation.dylib for Data, as a program built before
+# Foundation took its overlay in does.  The cache's copy of that library is only
+# a re-export of Foundation, so its Swift names must be found in Foundation's
+# Swift half.  It skips where swiftc cannot build for macOS 11.
+#
 # The suite skips without an x86_64 cache that holds CryptoKit, or without a
 # swiftc that targets both slices.
 set -euo pipefail
@@ -104,4 +110,31 @@ if [ "$rc" != 71 ] || ! grep -q 'no bridge for _\$s9CryptoKit' "$work/refused.er
     exit 1
 fi
 echo "PASS native cache Swift off by default (exit 71)"
+test=native_cache_data_overlay
+built=1
+for arch in x86_64 arm64; do
+    swiftc -module-name "$test" -target "$arch-apple-macos11" -O "tests/dynamic/$test.swift" \
+        -o "$work/$test.$arch" 2> "$work/$test.$arch.build" || built=0
+done
+if [ "$built" = 0 ]; then
+    echo "SKIP native cache Swift $test: swiftc cannot build for macOS 11 (the Command Line Tools lack the x86_64 compatibility libraries)"
+elif ! otool -L "$work/$test.x86_64" | grep -q '/usr/lib/swift/libswiftFoundation.dylib'; then
+    echo "SKIP native cache Swift $test: the macOS 11 build does not link libswiftFoundation"
+else
+    "$work/$test.arm64" > "$work/$test.expected"
+    for engine in jit interpreter; do
+        args=(-native -v)
+        if [ "$engine" = interpreter ]; then args+=(-no-jit); fi
+        env OCERZ_GUEST_ROOT= OCERZ_NATIVE_CACHE_SWIFT=1 \
+            /usr/bin/perl -e 'alarm 300; exec @ARGV' "$repo/ocerz" "${args[@]}" "$work/$test.x86_64" \
+            > "$work/$test.$engine.out" 2> "$work/$test.$engine.err" || true
+        if ! cmp -s "$work/$test.expected" "$work/$test.$engine.out"; then
+            echo "FAIL: native cache Swift $test $engine differs from arm64" >&2
+            diff "$work/$test.expected" "$work/$test.$engine.out" >&2 || true
+            grep -v 'is implemented in both' "$work/$test.$engine.err" | tail -20 >&2
+            exit 1
+        fi
+        echo "PASS native cache Swift $test $engine"
+    done
+fi
 echo "native cache Swift tests passed; logs: $work"
