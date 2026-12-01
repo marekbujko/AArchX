@@ -104,6 +104,8 @@ int ocerz_jit_fault_info(const struct OcerzVM *vm, const void *host_pc,
                          OcerzJitFaultInfo *out);
 
 int ocerz_jit_pc_in_arena(const struct OcerzVM *vm, const void *host_pc);
+/* the access an alignment arm stands for when host_pc is inside one, else host_pc itself */
+const void *ocerz_jit_arm_site(const struct OcerzVM *vm, const void *host_pc);
 /* the second tier (src/jit.c, "two tiers"): whether it is on, and the host pcs n busy guest threads were sampled at */
 int ocerz_jit_tier_on(void);
 int ocerz_jit_tier_feed(struct OcerzVM *vm, const void *const *pcs, int n);

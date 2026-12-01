@@ -28933,6 +28933,33 @@ int ocerz_jit_note_align_fault(struct OcerzVM *vm, const void *host_pc, uint64_t
     return 1;
 }
 
+/*
+ * The arm the alignment hot patch makes for an access lies outside every
+ * block, so a fault in one had no instruction to its name: a guest's own
+ * fault there was reported at the block's start, and an access translated
+ * with the low window's bit alone ("an orr for a guard") that was misaligned
+ * besides could not be learned.  Each arm is kept with the access it stands
+ * for, and the handler looks a pc up here before anything else
+ * (ocerz_jit_arm_site): the state at the access is the state in its arm, which
+ * changes two scratch registers and nothing of the guest's.
+ */
+#define AL_ARMS_MAX 16384
+static struct { const uint32_t *lo, *hi, *site; } g_al_arms[AL_ARMS_MAX];
+static unsigned g_al_arms_n;
+
+const void *ocerz_jit_arm_site(const struct OcerzVM *vm, const void *host_pc)
+{
+    const OcerzJit *jit = vm ? vm->jit : NULL;
+    const uint32_t *pc = (const uint32_t *)host_pc;
+    if (!jit || pc < jit->code_base || pc >= jit->code_end)
+        return host_pc;
+    unsigned n = __atomic_load_n(&g_al_arms_n, __ATOMIC_ACQUIRE);
+    for (unsigned i = 0; i < n; i++)
+        if (pc >= g_al_arms[i].lo && pc < g_al_arms[i].hi)
+            return g_al_arms[i].site;
+    return host_pc;
+}
+
 int ocerz_jit_hotpatch_align(struct OcerzVM *vm, const void *host_pc)
 {
     OcerzJit *jit = vm ? vm->jit : NULL;
@@ -29048,6 +29075,13 @@ int ocerz_jit_hotpatch_align(struct OcerzVM *vm, const void *host_pc)
                 sys_icache_invalidate(arm, (size_t)((uint8_t *)b.p - (uint8_t *)arm));
                 sys_icache_invalidate(site, 4);
                 rc = 1;
+                unsigned at = g_al_arms_n;
+                if (at < AL_ARMS_MAX) {
+                    g_al_arms[at].lo = arm;
+                    g_al_arms[at].hi = b.p;
+                    g_al_arms[at].site = site;
+                    __atomic_store_n(&g_al_arms_n, at + 1, __ATOMIC_RELEASE);
+                }
             } else {
                 *site = saved;
             }
@@ -31480,6 +31514,7 @@ static void code_index_reset_locked(OcerzJit *jit)
 
 static void jit_arena_reset_locked(OcerzJit *jit)
 {
+    __atomic_store_n(&g_al_arms_n, 0, __ATOMIC_RELEASE);
     __atomic_add_fetch(&ocerz_jit_retire_count, 1, __ATOMIC_RELEASE);
     for (size_t k = 0; k < jit->n_live; k++) {
         JitBlock *b = jit->live[k];

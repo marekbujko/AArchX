@@ -2596,6 +2596,8 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx)
                                                                        uc->uc_mcontext->__ss.__lr)
                              : NULL;
         struct OcerzVM *fvm = g_cur_cpu->vm;
+        if (hpc && fvm)
+            hpc = ocerz_jit_arm_site(fvm, hpc);
         int in_jit = hpc && fvm && ocerz_jit_pc_in_arena(fvm, hpc);
         if (in_jit) {
             uint64_t hx[29];
