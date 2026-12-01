@@ -297,7 +297,9 @@ static const Expect kEncodings[] = {
     { "@?16@0:8", OCERZ_OBJC_OK, "k{}(pp)", 0, 0 },
     { "v24@0:8B16", OCERZ_OBJC_OK, "v(ppb)", 0, 0 },
     { "v@:", OCERZ_OBJC_OK, "v(pp)", 0, 0 },
-    { "{?=b8b4b1b1b18[8S]}16@0:8", OCERZ_OBJC_BITFIELD, NULL, 0, 0 },
+    { "{?=b3b5}16@0:8", OCERZ_OBJC_BITFIELD, NULL, 0, 0 },
+    { "{?=b8b4b1b1b18[8S]}16@0:8", OCERZ_OBJC_OK, "{uHHHHHHHH}(pp)", 0, 0 },
+    { "@36@0:8{?=b8b4b1b1b18[8S]}16", OCERZ_OBJC_OK, "p(pp{uHHHHHHHH})", 0, 0 },
     { "(?=iq)16@0:8", OCERZ_OBJC_OK, "{l}(pp)", 0, 0 },
     { "{optional<int>=(?=ci)B}16@0:8", OCERZ_OBJC_OK, "{ib}(pp)", 0, 0 },
     { "v24@0:8{S=c(u=s[3c])}16", OCERZ_OBJC_OK, "v(pp{bhh})", 0, 0 },
@@ -431,6 +433,11 @@ static const char *oracle_intonly(const char *p, int *ok)
     return p + 1;
 }
 
+/* NSDecimal, the one structure with bitfields that crosses: its header lays it out the same on both
+   architectures, an unsigned int of bitfields and eight unsigned shorts, 20 bytes, which the runtime's own
+   NSGetSizeAndAlignment refuses to measure */
+#define KNOWN_BITFIELD_STRUCT "{?=b8b4b1b1b18[8S]}"
+
 static const char *oracle_type(const char *p, int member, int result, Oracle *o)
 {
     p = oracle_quals(p);
@@ -507,6 +514,10 @@ static const char *oracle_type(const char *p, int member, int result, Oracle *o)
         o->leaves += n * inner.leaves;
         return end;
     }
+    if (c == '{' && strncmp(p, KNOWN_BITFIELD_STRUCT, sizeof KNOWN_BITFIELD_STRUCT - 1) == 0) {
+        o->leaves += 9;
+        return p + sizeof KNOWN_BITFIELD_STRUCT - 1;
+    }
     if (c == '{') {
         const char *end = oracle_close(p, '{', '}');
         const char *eq = strchr(p, '=');
@@ -580,6 +591,8 @@ static unsigned long runtime_size(const char *type, int toplevel)
         return 8;
     if (*t == 'l' || *t == 'L')
         return 4;
+    if (strcmp(t, KNOWN_BITFIELD_STRUCT) == 0)
+        return 20;
     unsigned long size = 0, align = 0;
     NSGetSizeAndAlignment_(type, &size, &align);
     return size;
@@ -1327,13 +1340,24 @@ static void r_guest_fnptr(OcerzCPU *cpu)
     cpu->gpr[OCERZ_RDX] = scratch + 0x800;
 }
 
+static unsigned char bitfield_imp(void *self, void *cmd)
+{
+    (void)self;
+    (void)cmd;
+    return 0;
+}
+
 static void r_bitfield(OcerzCPU *cpu)
 {
-    void *d = ((void *(*)(void *, void *, void *))objc_msgSend_)(cls("NSDecimalNumber"),
-                                                                 sel("decimalNumberWithString:"), nsstr("1.5"));
-    cpu->gpr[OCERZ_RDI] = scratch + 0x100;
-    cpu->gpr[OCERZ_RSI] = ocerz_h2g(d);
-    cpu->gpr[OCERZ_RDX] = ocerz_h2g(sel("decimalValue"));
+    void *(*allocate)(void *, const char *, size_t) = dlsym(RTLD_DEFAULT, "objc_allocateClassPair");
+    bool (*add_method)(void *, void *, void *, const char *) = dlsym(RTLD_DEFAULT, "class_addMethod");
+    void (*register_pair)(void *) = dlsym(RTLD_DEFAULT, "objc_registerClassPair");
+    void *bits = allocate(cls("NSObject"), "OcerzBitfielder", 0);
+    add_method(bits, sel("flagBits"), (void *)bitfield_imp, "{?=b3b5}16@0:8");
+    register_pair(bits);
+    void *one = ((void *(*)(void *, void *))objc_msgSend_)(bits, sel("new"));
+    cpu->gpr[OCERZ_RDI] = ocerz_h2g(one);
+    cpu->gpr[OCERZ_RSI] = ocerz_h2g(sel("flagBits"));
 }
 
 static void r_va_null(OcerzCPU *cpu)
@@ -1397,7 +1421,7 @@ static const Refusal kRefusals[] = {
       "a guest block handed to native code was called, and it cannot be: it has no signature" },
     { "a guest function pointer", r_guest_fnptr, ocerz_objc_msgSend,
       "setHashFunction:] cannot cross: argument 0 is an x86 function pointer" },
-    { "a bitfield result", r_bitfield, ocerz_objc_msgSend_stret, "decimalValue] cannot cross: its method type"
+    { "a bitfield result", r_bitfield, ocerz_objc_msgSend, "flagBits] cannot cross: its method type"
       " encoding {" },
     { "a null va_list", r_va_null, ocerz_fmt_vsnprintf, "_vsnprintf: null guest va_list" },
     { "invalid va_list GP offsets", r_va_offsets, ocerz_fmt_vsnprintf, "invalid guest va_list offsets" },
