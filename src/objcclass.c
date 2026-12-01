@@ -61,6 +61,11 @@
  * at +initialize in the probe.  An entry's selector is sel_registerName of its
  * name, reached through the selector reference a relative entry names, already
  * canonical by then, or directly when the list says its selectors are direct.
+ * A relative list of an image of the x86_64 shared cache (src/cacheguest.c)
+ * says more: its selectors, and with flag 0x20000000 its type strings too, are
+ * offsets from the one base the cache's Objective-C optimization header names,
+ * @selector(🤯) in libobjc's __OBJC_RO, not from the entry, since a string
+ * pooled there can lie gigabytes from an image in another subcache.
  * Its types are the guest's own string, so method_getTypeEncoding answers the
  * x86 encoding, and its implementation is a callback slot bound to the guest's
  * function under the notation ocerz_objc_method_notation converts those types
@@ -282,6 +287,7 @@
 #include "ocerz/objcbridge.h"
 #include "ocerz/abi.h"
 #include "ocerz/bridge.h"
+#include "ocerz/cacheguest.h"
 #include "ocerz/dyld.h"
 #include "ocerz/mem.h"
 #include "ocerz/vdylib.h"
@@ -313,6 +319,7 @@
 #define OC_METHOD_FLAGS 0xffff0003u
 #define OC_METHOD_RELATIVE 0x80000000u
 #define OC_METHOD_DIRECT_SEL 0x40000000u
+#define OC_METHOD_CACHE_TYPES 0x20000000u
 #define OC_IMAGE_CLASS_PROPERTIES 0x40u
 #define OC_RO_BYTES 72
 #define OC_PROTOCOL_BASE 72
@@ -519,8 +526,15 @@ int ocerz_objc_method_at(const OcerzObjcList *list, uint32_t index, OcerzObjcMet
         return OCERZ_OBJC_OK;
     }
     uint64_t ref = e + (uint64_t)(int64_t)oc_rel(e);
-    out->name = (list->flags & OC_METHOD_DIRECT_SEL) ? ref : oc_word(ref);
-    out->types = e + 4 + (uint64_t)(int64_t)oc_rel(e + 4);
+    uint64_t cache_base = ocerz_cacheguest_selector_base(e);
+    if (cache_base && (list->flags & OC_METHOD_DIRECT_SEL))
+        out->name = cache_base + (uint64_t)(int64_t)oc_rel(e);
+    else
+        out->name = (list->flags & OC_METHOD_DIRECT_SEL) ? ref : oc_word(ref);
+    if (cache_base && (list->flags & OC_METHOD_CACHE_TYPES))
+        out->types = cache_base + (uint64_t)(int64_t)oc_rel(e + 4);
+    else
+        out->types = e + 4 + (uint64_t)(int64_t)oc_rel(e + 4);
     int32_t imp = oc_rel(e + 8);
     out->imp = imp ? e + 8 + (uint64_t)(int64_t)imp : 0;
     return OCERZ_OBJC_OK;
@@ -913,33 +927,75 @@ static void *oc_alloc(size_t bytes, const char *what, const char *clsname)
     return p;
 }
 
-static void *oc_methods(uint64_t list, void *cls, const char *clsname, int meta, uint64_t *load)
+/*
+ * A class of the x86_64 shared cache can have a list of lists where a list
+ * belongs: the cache's Objective-C optimizer attaches categories to their
+ * classes ahead of time and marks the pointer with its low bit.  Each eight-byte
+ * entry of that relative_list_list_t holds the header-info index of the image
+ * the list came from in its low 16 bits and, above them, the list's offset from
+ * the entry, signed.  The lists of images mapped as guests are taken, in the
+ * entries' order, categories before the class's own; a category from an image
+ * native mode answers natively, UIKitCore's on Swift's _SwiftObject, belongs
+ * to a class that is not this one there and is passed over.  An ordinary
+ * pointer is the one list.
+ */
+#define OC_LISTS_MAX 64
+
+static int oc_sublists(uint64_t tagged, uint64_t *lists)
 {
-    OcerzObjcList l;
-    int rc = ocerz_objc_method_list(list, &l);
-    if (rc != OCERZ_OBJC_OK)
-        oc_stop("guest class %s has a %s method list at %#llx whose entries are %u bytes, which ocerz"
-                " cannot read", clsname, meta ? "class" : "instance", (unsigned long long)list, l.entsize);
-    if (!l.count)
+    if (!(tagged & 1)) {
+        lists[0] = tagged;
+        return tagged ? 1 : 0;
+    }
+    uint64_t ll = tagged & ~1ull;
+    uint32_t entsize = oc_u32(ll), count = oc_u32(ll + 4), n = 0;
+    if (entsize != 8)
+        oc_stop("a list of lists at %#llx has %u-byte entries, which ocerz cannot read", (unsigned long long)ll,
+                entsize);
+    for (uint32_t i = 0; i < count && n < OC_LISTS_MAX; i++) {
+        uint64_t e = ll + 8 + (uint64_t)i * 8, v = oc_word(e);
+        int64_t off = (int64_t)v >> 16;
+        if (ocerz_cacheguest_objc_header((uint32_t)(v & 0xffff)))
+            lists[n++] = e + (uint64_t)off;
+    }
+    return (int)n;
+}
+
+static void *oc_methods(uint64_t tagged, void *cls, const char *clsname, int meta, uint64_t *load)
+{
+    uint64_t lists[OC_LISTS_MAX];
+    int nlists = oc_sublists(tagged, lists);
+    OcerzObjcList l[OC_LISTS_MAX];
+    uint32_t total = 0;
+    for (int k = 0; k < nlists; k++) {
+        int rc = ocerz_objc_method_list(lists[k], &l[k]);
+        if (rc != OCERZ_OBJC_OK)
+            oc_stop("guest class %s has a %s method list at %#llx whose entries are %u bytes, which ocerz"
+                    " cannot read", clsname, meta ? "class" : "instance", (unsigned long long)lists[k], l[k].entsize);
+        total += l[k].count;
+    }
+    if (!total)
         return NULL;
-    uint8_t *copy = oc_alloc(8 + 24 * (size_t)l.count, "method list", clsname);
-    uint32_t head = 24, count = l.count;
+    uint8_t *copy = oc_alloc(8 + 24 * (size_t)total, "method list", clsname);
+    uint32_t head = 24, count = total, at = 0;
     memcpy(copy, &head, 4);
     memcpy(copy + 4, &count, 4);
     void *load_sel = load ? oc_sel("load") : NULL;
-    for (uint32_t i = 0; i < l.count; i++) {
-        OcerzObjcMethod m;
-        ocerz_objc_method_at(&l, i, &m);
-        const char *name = oc_str(m.name);
-        if (!name)
-            oc_stop("guest class %s has a %s method with no selector", clsname, meta ? "class" : "instance");
-        void *sel = oc_sel(name);
-        const char *types = oc_str(m.types);
-        void *imp = oc_imp(cls, clsname, meta, sel, types, m.imp);
-        if (load && sel == load_sel && m.imp)
-            *load = m.imp;
-        uint64_t w[3] = { (uint64_t)(uintptr_t)sel, (uint64_t)(uintptr_t)types, (uint64_t)(uintptr_t)imp };
-        memcpy(copy + 8 + 24 * (size_t)i, w, sizeof w);
+    for (int k = 0; k < nlists; k++) {
+        for (uint32_t i = 0; i < l[k].count; i++, at++) {
+            OcerzObjcMethod m;
+            ocerz_objc_method_at(&l[k], i, &m);
+            const char *name = oc_str(m.name);
+            if (!name)
+                oc_stop("guest class %s has a %s method with no selector", clsname, meta ? "class" : "instance");
+            void *sel = oc_sel(name);
+            const char *types = oc_str(m.types);
+            void *imp = oc_imp(cls, clsname, meta, sel, types, m.imp);
+            if (load && sel == load_sel && m.imp)
+                *load = m.imp;
+            uint64_t w[3] = { (uint64_t)(uintptr_t)sel, (uint64_t)(uintptr_t)types, (uint64_t)(uintptr_t)imp };
+            memcpy(copy + 8 + 24 * (size_t)at, w, sizeof w);
+        }
     }
     return copy;
 }
@@ -1055,15 +1111,21 @@ static void *oc_protocol(uint64_t ref, int depth)
     return made;
 }
 
-static void *oc_protocol_list(uint64_t list, const char *owner)
+static void *oc_protocol_list(uint64_t tagged, const char *owner)
 {
-    uint64_t n = ocerz_objc_protocol_count(list);
-    if (!list || !n)
+    uint64_t lists[OC_LISTS_MAX];
+    int nlists = oc_sublists(tagged, lists);
+    uint64_t n = 0;
+    for (int k = 0; k < nlists; k++)
+        n += ocerz_objc_protocol_count(lists[k]);
+    if (!n)
         return NULL;
     uint64_t *copy = oc_alloc(8 * ((size_t)n + 1), "protocol list", owner);
     copy[0] = n;
-    for (uint64_t i = 0; i < n; i++)
-        copy[i + 1] = (uint64_t)(uintptr_t)oc_protocol(ocerz_objc_protocol_ref(list, i), 0);
+    uint64_t at = 1;
+    for (int k = 0; k < nlists; k++)
+        for (uint64_t i = 0; i < ocerz_objc_protocol_count(lists[k]); i++)
+            copy[at++] = (uint64_t)(uintptr_t)oc_protocol(ocerz_objc_protocol_ref(lists[k], i), 0);
     return copy;
 }
 
@@ -1160,6 +1222,14 @@ static uint8_t *oc_ro_copy(uint64_t ro, void *methods, void *protocols, const ch
     uint64_t m = (uint64_t)(uintptr_t)methods, p = (uint64_t)(uintptr_t)protocols;
     memcpy(copy + 32, &m, 8);
     memcpy(copy + 40, &p, 8);
+    uint64_t props;
+    memcpy(&props, copy + 64, 8);
+    if (props & 1) {
+        uint64_t lists[OC_LISTS_MAX];
+        int n = oc_sublists(props, lists);
+        props = n ? lists[n - 1] : 0;
+        memcpy(copy + 64, &props, 8);
+    }
     return copy;
 }
 

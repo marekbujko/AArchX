@@ -578,6 +578,7 @@
 #include "ocerz/vm.h"
 #include "ocerz/mem.h"
 #include "ocerz/cache.h"
+#include "ocerz/cacheguest.h"
 #include "ocerz/dyldapi.h"
 #include "ocerz/mode.h"
 #include "ocerz/vdylib.h"
@@ -791,6 +792,7 @@ typedef struct DynImage {
     uint64_t ext_slide;
     uint64_t ext_lo, ext_hi, ext_xlo, ext_xhi;
     uint64_t tc_ident;           /* ocerz_dyld_image_ident's answer, 0 until asked */
+    int cache_image;             /* 1 + its index in the x86_64 cache when mapped there (src/cacheguest.c), else 0 */
 } DynImage;
 
 #define DYN_DIMG_MAX 2048   /* VLC 2.2 alone loads 301 plugins */
@@ -1772,6 +1774,8 @@ static int dimg_is_guest_system(const DynImage *d)
 {
     static const char *const envs[2] = { "OCERZ_GUEST_ROOT", "OCERZ_GUEST_GNU_ROOT" };
     static const char *const dirs[2] = { "/runtime/guest/", "/runtime/guest-gnu/" };
+    if (d && d->cache_image)
+        return 1;
     for (int r = 0; d && r < 2; r++) {
         const char *root = getenv(envs[r]);
         size_t n = root ? strlen(root) : 0;
@@ -3269,21 +3273,27 @@ static uint64_t dep_mh(OcerzCache *cache, const char *path)
     return d ? d->load_base : 0;
 }
 
+/* The slide of an image from its header: the segment that starts the file, or failing one, __TEXT.  An image of
+   the shared cache has no segment at file offset 0, since its __TEXT's offset is where it lies in the cache's
+   file, and in native mode such an image is mapped slid (src/cacheguest.c). */
 static int64_t image_slide_d(uint64_t mh)
 {
     const uint8_t *h = (const uint8_t *)ocerz_g2h(mh);
     uint32_t ncmds = rd32(h + 16);
     const uint8_t *lc = h + sizeof(struct mach_header_64);
+    int64_t text_slide = 0;
     for (uint32_t n = 0; n < ncmds; n++) {
         const struct load_command *l = (const void *)lc;
         if (l->cmd == LC_SEGMENT_64) {
             const struct segment_command_64 *s = (const void *)lc;
             if (s->fileoff == 0 && s->filesize != 0)
                 return (int64_t)mh - (int64_t)s->vmaddr;
+            if (strncmp(s->segname, "__TEXT", 16) == 0)
+                text_slide = (int64_t)mh - (int64_t)s->vmaddr;
         }
         lc += l->cmdsize;
     }
-    return 0;
+    return text_slide;
 }
 
 struct seg_ent { uint64_t lo, hi, mh; };
@@ -4599,6 +4609,239 @@ static uint64_t virt_slot_of(void *ctx, const char *export_name)
     return found ? at : 0;
 }
 
+/*
+ * A library of the x86_64 shared cache taken as guest code (src/cacheguest.c,
+ * OCERZ_NATIVE_CACHE_SWIFT=1).  It is mapped where the cache puts it, moved by
+ * the one slide that puts the cache's window at the top of the guest arena, so
+ * its slide is that slide, its load commands keep the cache's addresses, and
+ * every pointer the cache bound into another image mapped the same way is
+ * already right once the slide info has added the slide.  Its file
+ * image is the host-side one cacheguest builds: the image's own load commands,
+ * export trie and symbols, and no fixups, so apply_fixups and the classic
+ * binder find nothing to do; its uses of the libraries native mode answers are
+ * pointed at the native answers by cacheguest_bind_all once the launch's
+ * libraries are all loaded.  An alias of an image already taken returns that
+ * image.
+ */
+static DynImage *load_cache_guest(OcerzCache *cache, const char *install_name, DynImage *loader,
+                                  const RpathList *rpaths)
+{
+    int ci = ocerz_cacheguest_find(install_name);
+    if (ci < 0)
+        return NULL;
+    for (int i = 0; i < g_dimgs_n; i++)
+        if (g_dimgs[i].cache_image == ci + 1)
+            return &g_dimgs[i];
+    if (g_dimgs_n >= DYN_DIMG_MAX) {
+        OCERZ_FATAL("too many disk dylibs to load (limit %d)\n", DYN_DIMG_MAX);
+        native_dl_reason("the loader holds as many images as it can", NULL);
+        return NULL;
+    }
+    if (ocerz_cacheguest_map_image(ci) != 0) {
+        native_dl_reason("its pages in the x86_64 cache could not be mapped", NULL);
+        return NULL;
+    }
+    size_t len = 0;
+    uint8_t *buf = ocerz_cacheguest_slice(ci, &len);
+    if (!buf) {
+        native_dl_reason("its load commands in the x86_64 cache could not be read", NULL);
+        return NULL;
+    }
+    DynImage *d = &g_dimgs[g_dimgs_n++];
+    memset(d, 0, sizeof *d);
+    d->slice = buf;
+    d->owned_buf = buf;
+    d->cache_image = ci + 1;
+    d->is_pie = 1;
+    d->slide = ocerz_cacheguest_slide();
+    d->load_base = ocerz_cacheguest_header(ci);
+    snprintf(d->path, sizeof d->path, "%s", ocerz_cacheguest_path(ci));
+    snprintf(d->install_name, sizeof d->install_name, "%s", install_name);
+    const uint8_t *lc = buf + sizeof(struct mach_header_64);
+    for (uint32_t i = 0; i < rd32(buf + 16); i++, lc += rd32(lc + 4))
+        if (rd32(lc) == LC_SEGMENT_64 && d->seg_count < DYN_SEG_MAX)
+            d->seg_vmaddr[d->seg_count++] = rd64(lc + 24);
+    dimg_record_id(d);
+    dimg_record_extent(d);
+    dimg_index(d);
+    OCERZ_LOG("dynamic: %s comes from the x86_64 cache, header at %#llx\n", install_name,
+              (unsigned long long)d->load_base);
+
+    RpathList *merged = malloc(sizeof *merged);
+    if (!merged) {
+        OCERZ_FATAL("no memory for the rpaths of %s\n", d->path);
+        return NULL;
+    }
+    collect_rpaths(d, rpaths, merged);
+    load_disk_deps(cache, d, merged);
+    free(merged);
+    d->seq = ++g_dimg_seq;
+    dimg_changed();
+    if (!g_ndl.active)
+        canonicalize_objc_selrefs(d);
+    return d;
+}
+
+/* The loaded image that answers the exports of cache image ci when ci itself is not mapped as a guest: the
+   library of that install name native mode loaded (a database's or a guest root's), libSystem for one of its
+   members, or the umbrella framework a sub-framework lives in. */
+static DynImage *cacheguest_answerer(int ci)
+{
+    const char *path = ocerz_cacheguest_path(ci);
+    if (!path)
+        return NULL;
+    DynImage *d = dimg_find_by_install_name(path);
+    if (!d)
+        d = dimg_find_by_path(path);
+    if (d)
+        return d->cache_image ? NULL : d;
+    if (strncmp(path, "/usr/lib/system/", 16) == 0)
+        return dimg_find_by_install_name("/usr/lib/libSystem.B.dylib");
+    const char *sub = strstr(path, ".framework/Versions/A/Frameworks/");
+    if (sub) {
+        char umbrella[1024];
+        const char *start = sub;
+        while (start > path && start[-1] != '/')
+            start--;
+        int n = snprintf(umbrella, sizeof umbrella, "%.*s.framework/Versions/A/%.*s", (int)(sub - path), path,
+                         (int)(sub - start), start);
+        if (n > 0 && (size_t)n < sizeof umbrella)
+            return dimg_find_by_install_name(umbrella);
+    }
+    return NULL;
+}
+
+typedef struct CacheBindCtx {
+    DynImage *answerer;
+    int image;
+    unsigned bound, missed, missed_got;
+} CacheBindCtx;
+
+/* whether a library native mode synthesizes answers a name with nothing but a stub */
+static int cacheguest_native_stub(const DynImage *answerer, const char *name)
+{
+    if (!answerer->is_virtual)
+        return 0;
+    const OcerzApiEntry *e = ocerz_apidb_find(ocerz_apidb_library(answerer->install_name), name);
+    return e && e->kind == OCERZ_API_STUB;
+}
+
+static uint64_t cacheguest_resolve(CacheBindCtx *c, const char *name, int *found)
+{
+    uint64_t value = ocerz_image_self_resolve_ex(c->answerer, name, found);
+    if (!*found && c->answerer->is_virtual) {
+        native_guest_runtime_for(g_run_cache, c->answerer, c->answerer, name);
+        value = ocerz_image_self_resolve_ex(c->answerer, name, found);
+    }
+    if (*found && !cacheguest_native_stub(c->answerer, name))
+        return value;
+    const char *alias;
+    for (int nth = 0; (alias = ocerz_cacheguest_alias(c->image, name, nth)) != NULL; nth++) {
+        int alias_found = 0;
+        uint64_t v = ocerz_image_self_resolve_ex(c->answerer, alias, &alias_found);
+        if (alias_found && !cacheguest_native_stub(c->answerer, alias)) {
+            *found = 1;
+            return v;
+        }
+    }
+    return value;
+}
+
+static int cacheguest_bind_use(void *vctx, const char *name, uint64_t location, uint64_t addend, int got)
+{
+    CacheBindCtx *c = vctx;
+    int found = 0;
+    uint64_t value = cacheguest_resolve(c, name, &found);
+    if (!found) {
+        if (got) {
+            c->missed_got++;
+        } else {
+            c->missed++;
+            if (ocerz_cacheguest_logging())
+                fprintf(stderr, "ocerz: cacheguest: no answer for %s in %s, used at %#llx\n", name,
+                        c->answerer->install_name, (unsigned long long)location);
+        }
+        return 0;
+    }
+    wr64((uint8_t *)ocerz_g2h(location), value + addend);
+    c->bound++;
+    return 0;
+}
+
+typedef struct CacheLeftCtx {
+    int image;
+    unsigned left;
+} CacheLeftCtx;
+
+static void cacheguest_report_left(void *vctx, uint64_t location, uint64_t target)
+{
+    CacheLeftCtx *c = vctx;
+    int ti = ocerz_cacheguest_image_at(target);
+    if (ti < 0 || ti == c->image)
+        return;
+    for (int i = 0; i < g_dimgs_n; i++)
+        if (g_dimgs[i].cache_image == ti + 1)
+            return;
+    if (rd64((const uint8_t *)ocerz_g2h(location)) != target)
+        return;
+    char what[512];
+    c->left++;
+    fprintf(stderr, "ocerz: cacheguest: %s still points at %s from %#llx\n", ocerz_cacheguest_path(c->image),
+            ocerz_cacheguest_describe(target, what, sizeof what), (unsigned long long)location);
+}
+
+/*
+ * Points every use, in the cache images mapped as guests and in their
+ * subcaches' coalesced GOTs, of a library native mode answers at the native
+ * answer, by name, through the cache's patch table.  A use whose name the
+ * answering library does not export stays pointing at the cache's copy, which
+ * is not mapped, so calling it faults at an address cacheguest can name; the
+ * coalesced GOT is shared by every image of a subcache, so most of its slots
+ * belong to images that are not loaded and their misses are only counted.
+ * libcorecrypto is loaded first if any cache image is (src/cacheguest.c says
+ * why).  Run once the launch's libraries are loaded and again after a dlopen.
+ */
+static void cacheguest_bind_all(OcerzCache *cache, DynImage *loader)
+{
+    if (!ocerz_cacheguest_enabled())
+        return;
+    int any = 0;
+    for (int i = 0; i < g_dimgs_n && !any; i++)
+        any = g_dimgs[i].cache_image != 0;
+    if (!any)
+        return;
+    if (!dimg_find_by_install_name("/usr/lib/system/libcorecrypto.dylib") &&
+        ocerz_cacheguest_wants("/usr/lib/system/libcorecrypto.dylib"))
+        load_cache_guest(cache, "/usr/lib/system/libcorecrypto.dylib", loader, NULL);
+    unsigned bound = 0, missed = 0, missed_got = 0;
+    int n = ocerz_cacheguest_count();
+    for (int ci = 0; ci < n; ci++) {
+        DynImage *answerer = cacheguest_answerer(ci);
+        if (!answerer)
+            continue;
+        CacheBindCtx c = { answerer, ci, 0, 0, 0 };
+        ocerz_cacheguest_each_use(ci, cacheguest_bind_use, &c);
+        bound += c.bound;
+        missed += c.missed;
+        missed_got += c.missed_got;
+    }
+    if (ocerz_cacheguest_logging())
+        fprintf(stderr, "ocerz: cacheguest: %u uses bound to native answers, %u data uses and %u shared GOT slots"
+                        " without one\n", bound, missed, missed_got);
+    if (ocerz_cacheguest_logging() >= 2) {
+        for (int i = 0; i < g_dimgs_n; i++) {
+            if (!g_dimgs[i].cache_image)
+                continue;
+            CacheLeftCtx c = { g_dimgs[i].cache_image - 1, 0 };
+            char name[17];
+            uint64_t vmaddr = 0, vmsize = 0;
+            for (int s = 0; ocerz_cacheguest_segment(c.image, s, name, &vmaddr, &vmsize); s++)
+                if (strncmp(name, "__DATA", 6) == 0 || strncmp(name, "__AUTH", 6) == 0)
+                    ocerz_cacheguest_each_slot(vmaddr, vmaddr + vmsize, cacheguest_report_left, &c);
+        }
+    }
+}
+
 static DynImage *load_disk_dylib(OcerzCache *cache, const char *install_name, DynImage *loader,
                                  const RpathList *rpaths)
 {
@@ -4606,8 +4849,16 @@ static DynImage *load_disk_dylib(OcerzCache *cache, const char *install_name, Dy
     DynImage *by_name = dimg_find_by_install_name(install_name);
     if (by_name)
         return by_name;
+    int cache_want = ocerz_mode == OCERZ_MODE_NATIVE ? ocerz_cacheguest_wants(install_name) : 0;
+    /* A member of libSystem that a library of the cache links by its own path is answered by libSystem's
+       database: libsystem_kernel, libsystem_platform and libsystem_pthread are on disk as universal files, whose
+       x86_64 code must not run beside the native libSystem. */
+    if (!cache_want && loader && loader->cache_image && strncmp(install_name, "/usr/lib/system/", 16) == 0)
+        return load_disk_dylib(cache, "/usr/lib/libSystem.B.dylib", loader, rpaths);
     char guest_path[1024];
-    int guest_override = native_guest_path(install_name, guest_path, sizeof guest_path);
+    int guest_override = cache_want == 2 ? 0 : native_guest_path(install_name, guest_path, sizeof guest_path);
+    if (cache_want && !guest_override)
+        return load_cache_guest(cache, install_name, loader, rpaths);
     if (!guest_override && ocerz_mode == OCERZ_MODE_NATIVE && ocerz_vdylib_have(install_name)) {
         if (g_dimgs_n >= DYN_DIMG_MAX) {
             OCERZ_FATAL("too many disk dylibs to load (limit %d)\n", DYN_DIMG_MAX);
@@ -6808,6 +7059,79 @@ int ocerz_dyld_native_objc_load_func(struct OcerzVM *vm, uint64_t func, uint64_t
     return ok;
 }
 
+/*
+ * Apple's Swift runtime, the one of the x86_64 cache, finds an image's Swift
+ * and Objective-C sections through objc_addLoadImageFunc2 and
+ * _dyld_lookup_section_info rather than objc_addLoadImageFunc and
+ * getsectiondata.  Its function gets the header and a handle dyld made for the
+ * image, and hands both back with a kind number to ask for one section.  ocerz
+ * makes the handle the header, and answers the kind from the image's own load
+ * commands.  The numbers are the ones a native process's
+ * _dyld_lookup_section_info answers for (a black-box probe on macOS 27): the
+ * six Swift sections, then the Objective-C image info and the fifteen
+ * Objective-C reference and list sections, in that order; any other number
+ * answers no section and the size ~0 the native call answers.
+ */
+static const char *const g_section_kinds[] = {
+    "__swift5_protos", "__swift5_proto", "__swift5_types", "__swift5_replace", "__swift5_replac2",
+    "__swift5_acfuncs", "__objc_imageinfo", "__objc_selrefs", "__objc_msgrefs", "__objc_classrefs",
+    "__objc_superrefs", "__objc_protorefs", "__objc_classlist", "__objc_nlclslist", "__objc_stublist",
+    "__objc_catlist", "__objc_catlist2", "__objc_nlcatlist", "__objc_protolist", "__objc_fork_ok",
+    "__objc_rawisa",
+};
+
+uint64_t ocerz_dyld_section_by_kind(uint64_t mh, uint64_t kind, uint64_t *size)
+{
+    *size = 0;
+    if (kind >= sizeof g_section_kinds / sizeof g_section_kinds[0]) {
+        *size = ~0ull;
+        return 0;
+    }
+    const uint8_t *h = mh ? (const uint8_t *)ocerz_g2h(mh) : NULL;
+    if (!h || rd32(h) != MH_MAGIC_64)
+        return 0;
+    int64_t slide = image_slide_d(mh);
+    const char *want = g_section_kinds[kind];
+    uint32_t ncmds = rd32(h + 16);
+    const uint8_t *lc = h + sizeof(struct mach_header_64);
+    for (uint32_t i = 0; i < ncmds; i++, lc += rd32(lc + 4)) {
+        if (rd32(lc) != LC_SEGMENT_64)
+            continue;
+        int text = strncmp((const char *)lc + 8, "__TEXT", 16) == 0;
+        if ((kind < 6) != text)
+            continue;
+        const uint8_t *sec = lc + 72;
+        for (uint32_t s = 0; s < rd32(lc + 64); s++, sec += 80) {
+            if (strncmp((const char *)sec, want, 16) == 0) {
+                *size = rd64(sec + 40);
+                return (uint64_t)((int64_t)rd64(sec + 32) + slide);
+            }
+        }
+    }
+    return 0;
+}
+
+static uint64_t *g_ndl_objc2_funcs;
+static int g_ndl_objc2_n, g_ndl_objc2_cap;
+
+int ocerz_dyld_native_objc_load_func2(struct OcerzVM *vm, uint64_t func, uint64_t stack_top)
+{
+    if (!func)
+        return 0;
+    pthread_mutex_lock(&g_load_lock);
+    int ok = ndl_append_func(&g_ndl_objc2_funcs, &g_ndl_objc2_n, &g_ndl_objc2_cap, func);
+    uint32_t n = ok ? ocerz_dyld_image_count() : 0;
+    NdlImage im;
+    for (uint32_t i = 0; i < n && !vm->exited; i++) {
+        if (ndl_image(i, &im)) {
+            uint64_t args[2] = { im.mh, im.mh };
+            ocerz_vm_call(vm, func, args, 2, stack_top);
+        }
+    }
+    pthread_mutex_unlock(&g_load_lock);
+    return ok;
+}
+
 int ocerz_dyld_native_remove_image_func(uint64_t func)
 {
     if (!func)
@@ -6940,6 +7264,12 @@ static uint64_t ndl_dlopen_locked(struct OcerzVM *vm, const char *path, int mode
         for (int i = before; i < after && !vm->exited; i++) {
             uint64_t args[1] = { g_dimgs[i].load_base };
             ocerz_vm_call(vm, g_ndl_objc_funcs[f], args, 1, stack_top);
+        }
+    }
+    for (int f = 0; f < g_ndl_objc2_n && !vm->exited; f++) {
+        for (int i = before; i < after && !vm->exited; i++) {
+            uint64_t args[2] = { g_dimgs[i].load_base, g_dimgs[i].load_base };
+            ocerz_vm_call(vm, g_ndl_objc2_funcs[f], args, 2, stack_top);
         }
     }
     protect_ro_flush();
@@ -7605,6 +7935,7 @@ int ocerz_dyld_run(struct OcerzVM *vm, const char *path, int argc, char **argv, 
     g_main_loading = &img;
     load_disk_deps(&cache, &img, &main_rpaths);
     flat_flush(&cache);
+    cacheguest_bind_all(&cache, &img);
 
     r = apply_fixups(&img, &cache);
     if (r != OCERZ_OK) {

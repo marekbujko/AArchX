@@ -119,6 +119,8 @@ static inline int ocerz_host_in_guest_reservation(const void *haddr)
 
 int ocerz_mem_init(uint64_t lo, uint64_t hi);
 void ocerz_mem_set_alloc_floor(uint64_t floor);
+/* keeps allocations without an address below ceiling, leaving the arena above it to callers that map by address */
+int ocerz_mem_set_alloc_ceiling(uint64_t ceiling);
 int ocerz_addr_mapped(uint64_t gaddr);
 int ocerz_mem_init_identity(uint64_t size);
 int ocerz_mem_init_identity_at(uint64_t base, uint64_t size);

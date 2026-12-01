@@ -1562,13 +1562,23 @@ static int identity_arena(void *p, uint64_t size)
     return OCERZ_OK;
 }
 
+/* The top of the arena that allocations without an address may use: all of it unless
+   ocerz_mem_set_alloc_ceiling kept a window at the top for something placed there by address,
+   the x86_64 cache's images in native mode (src/cacheguest.c). */
+static uint64_t alloc_ceiling;
+
+static uint64_t alloc_top(void)
+{
+    return alloc_ceiling && alloc_ceiling < ocerz_arena_hi ? alloc_ceiling : ocerz_arena_hi;
+}
+
 static uint64_t find_free_span_locked(uint64_t start, uint64_t end,
                                       uint64_t glen, uint64_t align)
 {
     if (start < alloc_floor)
         start = alloc_floor;
-    if (end > ocerz_arena_hi)
-        end = ocerz_arena_hi;
+    if (end > alloc_top())
+        end = alloc_top();
     if (glen == 0 || glen > UINT64_MAX - OCERZ_HOST_PAGE)
         return 0;
     if (start >= end)
@@ -1609,10 +1619,10 @@ static uint64_t find_free_span_locked(uint64_t start, uint64_t end,
 static uint64_t find_anywhere_locked(uint64_t glen, uint64_t align)
 {
     uint64_t start = bump_next;
-    if (start < alloc_floor || start >= ocerz_arena_hi)
+    if (start < alloc_floor || start >= alloc_top())
         start = alloc_floor;
 
-    uint64_t gaddr = find_free_span_locked(start, ocerz_arena_hi, glen, align);
+    uint64_t gaddr = find_free_span_locked(start, alloc_top(), glen, align);
     if (!gaddr && start > alloc_floor)
         gaddr = find_free_span_locked(alloc_floor, start, glen, align);
     return gaddr;
@@ -2566,6 +2576,16 @@ void ocerz_mem_set_alloc_floor(uint64_t floor)
             bump_next = floor;
     }
     map_lock_release();
+}
+
+int ocerz_mem_set_alloc_ceiling(uint64_t ceiling)
+{
+    map_lock_acquire();
+    int ok = ceiling > alloc_floor && ceiling <= alloc_top() && bump_next <= ceiling;
+    if (ok)
+        alloc_ceiling = ceiling;
+    map_lock_release();
+    return ok ? OCERZ_OK : OCERZ_ENOMEM;
 }
 
 int ocerz_addr_readable(uint64_t gaddr)

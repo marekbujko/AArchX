@@ -3408,6 +3408,32 @@ static int br_objc_add_load_image_func(struct OcerzVM *vm, OcerzCPU *cpu)
     return br_answer(vm, cpu, 0);
 }
 
+static int br_objc_add_load_image_func2(struct OcerzVM *vm, OcerzCPU *cpu)
+{
+    ocerz_dyld_native_objc_load_func2(vm, cpu->gpr[OCERZ_RDI], br_stack_below(cpu));
+    return br_answer(vm, cpu, 0);
+}
+
+/* _dyld_get_shared_cache_range(&length): native mode gives the guest no shared cache of its own, so the answer is
+   none, an empty range at 0; the images of the x86_64 cache it may run as guest libraries (src/cacheguest.c) are
+   ordinary images to it, whose sections its Swift runtime reads like any other's */
+static int br_dyld_shared_cache_range(struct OcerzVM *vm, OcerzCPU *cpu)
+{
+    if (cpu->gpr[OCERZ_RDI])
+        ocerz_st(cpu->gpr[OCERZ_RDI], 8, 0);
+    return br_answer(vm, cpu, 0);
+}
+
+/* _dyld_lookup_section_info(header, handle, kind) answers a 16-byte structure, the section's address and size,
+   in RAX and RDX; the handle is the one objc_addLoadImageFunc2's function was given, which ocerz makes the header */
+static int br_dyld_lookup_section_info(struct OcerzVM *vm, OcerzCPU *cpu)
+{
+    uint64_t size = 0;
+    uint64_t addr = ocerz_dyld_section_by_kind(cpu->gpr[OCERZ_RDI], cpu->gpr[OCERZ_RDX], &size);
+    cpu->gpr[OCERZ_RDX] = size;
+    return br_answer(vm, cpu, addr);
+}
+
 static int br_dyld_register_remove_image(struct OcerzVM *vm, OcerzCPU *cpu)
 {
     ocerz_dyld_native_remove_image_func(cpu->gpr[OCERZ_RDI]);
@@ -3770,6 +3796,9 @@ static const BrHandler g_br_handlers[] = {
     { "NSClassFromString",          ocerz_objc_NSClassFromString },
     { "class_setSuperclass",        ocerz_objc_class_setSuperclass },
     { "objc_addLoadImageFunc",      br_objc_add_load_image_func },
+    { "objc_addLoadImageFunc2",     br_objc_add_load_image_func2 },
+    { "dyld_lookup_section_info",   br_dyld_lookup_section_info },
+    { "dyld_shared_cache_range",    br_dyld_shared_cache_range },
     { "objc_setHook_getClass",      ocerz_objc_setHook_getClass },
     { "objc_setHook_getImageName",  ocerz_objc_setHook_getImageName },
     { "objc_setHook_lazyClassNamer", ocerz_objc_setHook_lazyClassNamer },

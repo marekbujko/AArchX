@@ -135,7 +135,9 @@
 # recursive-lock calls the Swift Concurrency runtime makes,
 # os_unfair_lock_lock_with_options, which Chromium weak-imports and calls
 # whenever it binds, rootless_restricted_environment, the os_variant queries,
-# _os_feature_enabled_impl, libdispatch's _dispatch_is_multithreaded,
+# _os_feature_enabled_impl and _os_feature_enabled_simple_impl, whose third
+# argument is the answer for a feature the system does not list (Apple's own
+# Swift runtime asks it, src/cacheguest.c), libdispatch's _dispatch_is_multithreaded,
 # _dispatch_is_fork_of_multithreaded_parent and dispatch_source_cancel_and_wait,
 # which sqlite3 calls, and the _qtn_file calls Apple's open-source unzip and
 # bsdtar make, are in no SDK header, so the rules can only stub them, but their
@@ -436,20 +438,26 @@
 # host dyld loads, none of which is a guest image, so it is special too: ocerz
 # calls the guest's function for every guest image instead, the ones loaded
 # already and each one a dlopen loads later (src/dyld.c).
-# objc_addLoadImageFunc2 stays a stub.  objc_readClassPair and
-# _objc_realizeClassFromSwift register a class the Swift runtime has built
-# while running, and are special so that ocerz prepares the class before the
-# native runtime reads it (src/objcbridge.c).  objc_getClass, objc_lookUpClass,
-# objc_getRequiredClass, objc_getMetaClass and Foundation's NSClassFromString
-# are special because a guest Swift runtime defines classes the native one
-# already has under the same names, and the native runtime answers a name with
-# the native class; the guest is answered with its own class instead
-# (src/objcclass.c).  They also keep from the guest the native classes whose
-# methods make arm64 tagged pointers on request: the Swift runtime asks
-# NSIndirectTaggedPointerString for one to bridge every string literal
-# (src/objcbridge.c, the Swift runtime).  class_setSuperclass is special so that
-# the cached message signatures are retired after the guest's runtime moves its
-# string, array, dictionary and set bases under Foundation's
+# objc_addLoadImageFunc2, which Apple's own Swift runtime calls instead, is
+# answered the same way, its function called with each guest image's header
+# and a handle, the header again, that _dyld_lookup_section_info, special in
+# libSystem, takes back to find one of the image's Swift or Objective-C
+# sections by kind (src/dyld.c).  objc_readClassPair and
+# _objc_realizeClassFromSwift register a class the Swift runtime has built while
+# running, and are special so that ocerz prepares the class before the native
+# runtime reads it (src/objcbridge.c).  _objc_supportsLazyRealization, which
+# Apple's own Swift runtime asks before it relies on the second, crosses: the
+# native runtime's answer is the one ocerz implements.  objc_getClass,
+# objc_lookUpClass, objc_getRequiredClass, objc_getMetaClass and Foundation's
+# NSClassFromString are special because a guest Swift runtime defines classes
+# the native one already has under the same names, and the native runtime
+# answers a name with the native class; the guest is answered with its own
+# class instead (src/objcclass.c).  They also keep from the guest the native
+# classes whose methods make arm64 tagged pointers on request: the Swift
+# runtime asks NSIndirectTaggedPointerString for one to bridge every string
+# literal (src/objcbridge.c, the Swift runtime).  class_setSuperclass is special
+# so that the cached message signatures are retired after the guest's runtime
+# moves its string, array, dictionary and set bases under Foundation's
 # classes.  _objc_init, _objc_map_images and _objc_load_image are dyld's own
 # entry points into the runtime.  The SDK's libobjc exports no map_images,
 # load_images or unmap_image under those names.
@@ -842,6 +850,20 @@ special _dyld_minos_at_least dyld_minos_at_least
 special __dyld_is_memory_immutable dyld_is_memory_immutable
 special _dyld_shared_cache_some_image_overridden dyld_cache_some_image_overridden
 special __dyld_shared_cache_contains_path dyld_cache_contains_path
+special __dyld_lookup_section_info dyld_lookup_section_info
+# Apple's own Swift runtime, the x86_64 cache's (src/cacheguest.c), asks dyld
+# about the Swift optimizations of the cache it was built into: which version
+# of precomputed protocol conformances it has, under which alone the runtime
+# asks _dyld_find_protocol_conformance, whether an image has any, and the
+# table of metadata the cache prespecialized.  No such table is mapped for the
+# guest, so each answers 0, and the runtime finds conformances in each image's
+# sections and builds its metadata itself, as for any image outside a cache.
+special __dyld_swift_optimizations_version nothing
+special __dyld_has_preoptimized_swift_protocol_conformances nothing
+special __dyld_get_swift_prespecialized_data nothing
+# _dyld_get_shared_cache_range answers that the guest has no shared cache: the
+# cache's images it runs are ordinary images to it.
+special __dyld_get_shared_cache_range dyld_shared_cache_range
 stub _dyld_* override
 stub __dyld_* override
 stub _NSAddImage override
@@ -1006,6 +1028,7 @@ fn _os_variant_check os_variant_check B(pp)
 fn _os_variant_copy_description os_variant_copy_description p(p)
 fn _os_unfair_recursive_lock_trylock os_unfair_recursive_lock_trylock B(p)
 fn __os_feature_enabled_impl _os_feature_enabled_impl B(pp)
+fn __os_feature_enabled_simple_impl _os_feature_enabled_simple_impl B(ppB)
 fn __dispatch_is_multithreaded _dispatch_is_multithreaded B()
 fn __dispatch_is_fork_of_multithreaded_parent _dispatch_is_fork_of_multithreaded_parent B()
 fn _dispatch_source_cancel_and_wait dispatch_source_cancel_and_wait v(p)
@@ -1194,13 +1217,14 @@ data __objc_empty_cache _objc_empty_cache
 var __objc_empty_vtable 8 zero
 
 stub __objc_setHook_* override
-stub _objc_addLoadImageFunc* override
 special _objc_setHook_getClass objc_setHook_getClass
 special _objc_setHook_getImageName objc_setHook_getImageName
 special _objc_setHook_lazyClassNamer objc_setHook_lazyClassNamer
 special _objc_addLoadImageFunc objc_addLoadImageFunc
+special _objc_addLoadImageFunc2 objc_addLoadImageFunc2
 special _objc_readClassPair objc_readClassPair
 special __objc_realizeClassFromSwift objc_realizeClassFromSwift
+fn __objc_supportsLazyRealization _objc_supportsLazyRealization B()
 special _objc_getClass objc_getClass
 special _objc_lookUpClass objc_lookUpClass
 special _objc_getRequiredClass objc_getRequiredClass

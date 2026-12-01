@@ -115,6 +115,10 @@ int ocerz_dyld_unwind_sections(uint64_t addr, uint64_t sections);
 int ocerz_dyld_image_slide(uint64_t mh, uint64_t *slide);
 int ocerz_dyld_native_add_image_func(struct OcerzVM *vm, uint64_t func, uint64_t stack_top);
 int ocerz_dyld_native_objc_load_func(struct OcerzVM *vm, uint64_t func, uint64_t stack_top);
+/* objc_addLoadImageFunc2: func(header, handle) for every guest image, the handle being the header, which
+   _dyld_lookup_section_info hands back to ocerz_dyld_section_by_kind */
+int ocerz_dyld_native_objc_load_func2(struct OcerzVM *vm, uint64_t func, uint64_t stack_top);
+uint64_t ocerz_dyld_section_by_kind(uint64_t mh, uint64_t kind, uint64_t *size);
 int ocerz_dyld_native_remove_image_func(uint64_t func);
 int ocerz_dyld_is_memory_immutable(uint64_t addr, uint64_t len);
 int ocerz_dyld_native_names_library(const char *path);
