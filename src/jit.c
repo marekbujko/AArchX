@@ -1050,6 +1050,7 @@ typedef struct JitBlock {
     uint32_t epi_off;                   /* where its common epilogue starts, 0 if none (epi_share) */
     uint16_t epi_w;                     /* that epilogue's words, at the block's end */
     uint8_t epi_shared;                 /* it is one branch to a copy elsewhere: code_words is epi_off + 1 */
+    uint8_t lowspec;                    /* an access of it sets the low window's bit untested ("an orr for a guard") */
     uint8_t tier;                       /* 2: laid out with its function once it was found hot; 1: tried, left whole (tier_promote) */
     uint8_t tier_defer;                 /* times its promotion waited for a branch probe */
     int8_t ftop;                        /* the x87 stack top its translation was given, -1 for none */
@@ -1747,6 +1748,89 @@ static void cp_mark(uint64_t key)
 }
 static inline int mem_guard_needed(void) { return ocerz_low_base != 0 || g_cp_guard; }
 static int g_low_top;
+/*
+ * ---- an orr for a guard ----
+ * A third of the words of a game's translated code were the Wine layout's
+ * guard: an access through a register that is neither rsp nor a base the block
+ * settled where it starts took an add, a compare with 12 GB, a branch and an
+ * orr before it, 4.7 words where Rosetta, which may map the low 4 GB, has one.
+ * The orr alone is right for nearly every address: below 12 GB it gives the
+ * window, and above it an address that has the window's bit already, as all
+ * the memory Wine allocates high has, is unchanged.  The one it is wrong for,
+ * above 12 GB with that bit clear, comes out a window's base too high, where
+ * nothing is ever mapped (ocerz_mem_init_low_shadow reserves it, and says in
+ * ocerz_low_spec_ok whether it could).  So with OCERZ_LOWSPEC=1 an access is
+ * translated with the orr and no test, and the fault of a wrong one is how it
+ * is learned: the handler (vm.c) marks the instruction, retires the block and
+ * runs the instruction once in the interpreter, which forms the address in
+ * full, and the next translation of that instruction has today's guard.  One
+ * that faults again marks its block, which is then translated as before.
+ * g_lowspec says the block being translated may do it, JitBlock.lowspec that
+ * it did.  Top-strip blocks (g_low_top) and the hoisted bases keep their own
+ * forms.
+ */
+static int g_lowspec, g_blk_lowspec;
+static int ff_exact_at(int i);
+static const X86Insn *g_cur_insns;
+static int g_cur_insns_n;
+static uint64_t g_ls_made, g_ls_faults, g_ls_inexact, g_ls_marked;
+#define LS_N (1u << 18)
+#define LS_BLK (1ull << 62)
+static uint64_t g_ls_marks[LS_N];
+static int g_ls_full;
+/* Code that is itself above 12 GB without the window's bit works on memory of that kind: Wine's own Mac libraries,
+   at 0x7a..., with their stacks and heap beside them, were 180,000 instructions to learn one fault at a time in a
+   game, which filled the table before the game's code was translated.  Such code is not given the orr at all, and
+   any 16 MB of code that has been wrong LS_REGION_MAX times is left alone from then on (64 times was too few: the
+   game's own engine reaches it in seconds, through the few hundred instructions of it that touch the host's memory). */
+#define LS_REGION_MAX 8192
+static uint16_t g_ls_region[4096];
+static unsigned ls_region(uint64_t rip) { return (unsigned)(((rip >> 24) * 0x9E3779B97F4A7C15ull) >> 52); }
+static int lowspec_code(uint64_t rip)
+{
+    if (rip >= OCERZ_LOW_LIMIT && !(rip & ocerz_low_base))
+        return 0;
+    return g_ls_region[ls_region(rip)] < LS_REGION_MAX;
+}
+static int ls_has(uint64_t key)
+{
+    if (g_ls_full) return 1;
+    unsigned i = (unsigned)((key * 0x9E3779B97F4A7C15ull) >> 46) & (LS_N - 1);
+    for (unsigned k = 0; k < LS_N; k++, i = (i + 1) & (LS_N - 1)) {
+        uint64_t v = __atomic_load_n(&g_ls_marks[i], __ATOMIC_RELAXED);
+        if (v == key) return 1;
+        if (v == 0) return 0;
+    }
+    return 0;
+}
+static void ls_add(uint64_t key)
+{
+    unsigned i = (unsigned)((key * 0x9E3779B97F4A7C15ull) >> 46) & (LS_N - 1);
+    for (unsigned k = 0; k < LS_N / 2; k++, i = (i + 1) & (LS_N - 1)) {
+        uint64_t v = __atomic_load_n(&g_ls_marks[i], __ATOMIC_RELAXED);
+        if (v == key) return;
+        if (v == 0 && __atomic_compare_exchange_n(&g_ls_marks[i], &v, key, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            return;
+    }
+    g_ls_full = 1;
+}
+static int lowspec_insn(const X86Insn *insn)
+{
+    if (!g_lowspec || !insn || !g_cur_insns || insn < g_cur_insns ||
+        insn >= g_cur_insns + g_cur_insns_n || insn - g_cur_insns >= JIT_MAX_BLOCK_INSNS)
+        return 0;
+    /* a fault at it must leave the right flags (build_fault_flag_recipes): the rest of the block runs from them */
+    if (!ff_exact_at((int)(insn - g_cur_insns))) {
+        g_ls_inexact++;
+        return 0;
+    }
+    if (ls_has(insn->rip)) {
+        g_ls_marked++;
+        g_tc_learned = 1;
+        return 0;
+    }
+    return 1;
+}
 /* The Wine layout's stack delta in x0 (emit_stack_delta), for the block being translated. */
 static int g_lowstack, g_lowstack_from, g_lowstack_check, g_m32low;
 /*
@@ -5727,6 +5811,11 @@ static void wine_guard(A64Buf *b, const X86Insn *insn, int addr_reg)
         a64_emit32(b, 0xd4200000u | (0x77u << 5));
         a64_patch_bcond(ok, a64_label(b));
     }
+    if (lowspec_insn(insn) && a64_try_orr_imm(b, 1, addr_reg, addr_reg, ocerz_low_base)) {
+        g_blk_lowspec = 1;
+        g_ls_made++;
+        return;
+    }
     a64_subs_reg(b, 1, A64_ZR, addr_reg, WLIM, 0);
     if (g_tier2)
         g_tier_guards++;
@@ -6589,7 +6678,7 @@ static int g_cur_fpb = -1;
 static int g_fcmp_self_vreg = -1;
 static int g_fcmp_self_idx = -1;
 /* wine_base_ea's settled base: JTA holds base's host address, from after until JTA or base is written */
-static struct { int valid, idx; unsigned base; int32_t min; unsigned long long seq; const uint32_t *start, *after; } g_wb;
+static struct { int valid, idx, spec; unsigned base; int32_t min; unsigned long long seq; const uint32_t *start, *after; } g_wb;
 static void ea_cache_reset(void) { g_ea_cache.valid = 0; g_wb.valid = 0; }
 static int a64_word_may_write_reg(uint32_t w, unsigned r)
 {
@@ -6711,6 +6800,16 @@ static int wine_base_ea(A64Buf *b, const X86Insn *insn, const X86Operand *op, in
         if (a64_word_may_write_x15(*w) || (*w & 0xfc000000u) == 0x94000000u || (*w & 0xfffffc1fu) == 0xd63f0000u)
             reuse = 0;
     if (reuse && (!wtab_reg(op->base) || g_wtab_wr[op->base][g_wb.idx] < g_cur_insn_idx)) reuse = 0;
+    if (reuse && g_wb.spec && !lowspec_insn(insn)) reuse = 0;
+    if (!reuse && lowspec_insn(insn) && a64_try_orr_imm(b, 1, JTA, hb, ocerz_low_base)) {
+        g_blk_lowspec = 1;
+        g_ls_made++;
+        g_ea_cache.valid = 0;
+        g_wb.valid = cur; g_wb.base = op->base; g_wb.seq = g_callout_seq; g_wb.start = b->start; g_wb.after = b->p;
+        g_wb.idx = g_cur_insn_idx; g_wb.min = INT32_MIN; g_wb.spec = 1;
+        *disp_out = (int32_t)d;
+        return 1;
+    }
     if (!reuse) {
         if (ENV_ON("OCERZ_WLIM_CHECK")) {
             a64_mov_imm64(b, JTT, OCERZ_LOW_LIMIT);
@@ -6744,7 +6843,7 @@ static int wine_base_ea(A64Buf *b, const X86Insn *insn, const X86Operand *op, in
         }
         g_ea_cache.valid = 0;
         g_wb.valid = cur; g_wb.base = op->base; g_wb.seq = g_callout_seq; g_wb.start = b->start; g_wb.after = b->p;
-        g_wb.idx = g_cur_insn_idx; g_wb.min = mn;
+        g_wb.idx = g_cur_insn_idx; g_wb.min = mn; g_wb.spec = 0;
     }
     *disp_out = (int32_t)d;
     return 1;
@@ -24472,7 +24571,7 @@ typedef struct {
     uint8_t kind, pin_class, side, probing, pad[4];
 } TcEdge;
 typedef struct { uint32_t ft_site, tk_trip; } TcProf;
-enum { TCF_COMPACT = 1, TCF_FAULTF = 2, TCF_PROF = 4, TCF_LEARNED = 8, TCF_PRISTINE = 16 };
+enum { TCF_COMPACT = 1, TCF_FAULTF = 2, TCF_PROF = 4, TCF_LEARNED = 8, TCF_PRISTINE = 16, TCF_LOWSPEC = 32 };
 #define TC_NONE UINT32_MAX
 #define TC_OUT_MAX (256u << 10)
 #define TC_HASH_SEED 0x243f6a8885a308d3ull
@@ -24958,7 +25057,8 @@ static void tc_put(OcerzJit *jit, JitBlock *blk)
     for (uint32_t i = 0; pristine && i < ndep; i++)
         pristine = ocerz_cache_text(g_tc_mdep[i].lo, g_tc_mdep[i].hi, 1);
     r.flags = (uint8_t)((compact ? TCF_COMPACT : 0) | (blk->fault_flags ? TCF_FAULTF : 0) |
-                        (blk->prof ? TCF_PROF : 0) | (g_tc_learned ? TCF_LEARNED : 0) | (pristine ? TCF_PRISTINE : 0));
+                        (blk->prof ? TCF_PROF : 0) | (g_tc_learned ? TCF_LEARNED : 0) | (pristine ? TCF_PRISTINE : 0) |
+                        (blk->lowspec ? TCF_LOWSPEC : 0));
     uint64_t tag = pristine ? tc_cache_tag() : 0;
     memcpy(r.cache_tag, &tag, sizeof r.cache_tag);
     memcpy(r.host_holds, blk->host_holds, sizeof r.host_holds);
@@ -25430,6 +25530,7 @@ static JitBlock *tc_load_built(OcerzJit *jit, const TcView *vp, uint64_t rip, in
     blk->body_noreload = TC_AT(r->body_noreload);
     blk->hoist_sig = r->hoist_sig;
     blk->ordered_loads = r->ordered_loads;
+    blk->lowspec = (r->flags & TCF_LOWSPEC) != 0;
     blk->stop_patch = TC_AT(r->stop_patch);
     blk->stop_insn = r->stop_insn;
     /* tc_put saves only blocks whose stop sites hold their running words */
@@ -26388,6 +26489,11 @@ static JitBlock *translate_one(OcerzJit *jit, uint64_t rip, int mode32)
     g_n_oolslow = 0;
     g_cp_guard = ocerz_commpage && (ENV_ON("OCERZ_CP_GUARD_ALL") || cp_marked(jit_key(rip, mode32)));
     g_low_top = ocerz_low_base && (ENV_ON("OCERZ_LOW_TOP_GUARD") || cp_marked(jit_key(rip, mode32)));
+    g_lowspec = ocerz_low_spec_ok && ocerz_low_base && !mode32 && !g_low_top && lowspec_code(rip) &&
+                !ls_has(jit_key(rip, mode32) | LS_BLK);
+    if (ocerz_low_spec_ok && ocerz_low_base && !mode32 && !g_low_top && !g_lowspec)
+        g_tc_learned = 1;
+    g_blk_lowspec = 0;
     { static int all = -1; if (all < 0) all = getenv("OCERZ_AL_GUARD_ALL") ? 1 : 0; if (all) g_al_all = 1; }
     g_align_blk = !g_plain_mem && al_marked(jit_key(rip, mode32) | AL_BLK_TAG);
     g_align_any = g_align_blk;
@@ -28220,6 +28326,7 @@ promo_push_fallthrough:
         }
         blk->has_ent = 1;
     }
+    blk->lowspec = (uint8_t)g_blk_lowspec;
     blk->tier = g_tier2 ? (g_split ? 2 : 1) : 0;
     if (g_tier2 && !g_split)
         g_tier_whole++;
@@ -28899,6 +29006,38 @@ int ocerz_jit_note_commpage_fault(struct OcerzVM *vm, const void *host_pc, uint6
     ocerz_jit_invalidate_range(vm, block_rip, 1);
     if (fault_rip != block_rip) ocerz_jit_invalidate_range(vm, fault_rip, 1);
     g_churn_suppress = prev;
+    return 1;
+}
+
+/* An access translated with the orr alone faulted above the low window ("an orr for a guard"): the instruction is
+   marked, or its block if it was marked already, and the block retired.  kept says the address is one that is
+   kept unmapped for this, where nothing else faults; otherwise 0 if the block made no such access (the block a
+   pc is found in is not always the one that owns it: a continuation placed in its caller). */
+int ocerz_jit_note_lowspec_fault(struct OcerzVM *vm, const void *host_pc, uint64_t fault_rip, uint64_t host_addr, int kept)
+{
+    OcerzJit *jit = vm ? vm->jit : NULL;
+    const JitBlock *b = fault_block(jit, (const uint32_t *)host_pc);
+    if (!b || (!kept && !b->lowspec))
+        return 0;
+    int fresh = !ls_has(fault_rip);
+    if (fresh)
+        ls_add(fault_rip);
+    else
+        ls_add(b->key | LS_BLK);
+    g_ls_faults++;
+    unsigned region = ls_region(fault_rip);
+    if (g_ls_region[region] < LS_REGION_MAX)
+        g_ls_region[region]++;
+    if (ENV_ON("OCERZ_LOWSPEC_LOG"))
+        fprintf(stderr, "ocerz: LOWSPEC[%d] block %#llx instruction %#llx at host %#llx %s (%llu faults, %llu made)\n",
+                (int)getpid(), (unsigned long long)blk_rip(b), (unsigned long long)fault_rip,
+                (unsigned long long)host_addr, fresh ? "takes the guard from now on" : "again: its block takes the guards",
+                (unsigned long long)g_ls_faults, (unsigned long long)g_ls_made);
+    if (!fresh && cache_lookup_k(jit, b->key) != b) {
+        retire_stale_copy(vm, jit, b);
+        return 1;
+    }
+    retire_fault_blocks(vm, jit, b, blk_rip(b), fault_rip, blk_mode32(b));
     return 1;
 }
 
@@ -31994,8 +32133,12 @@ static int tier_promote(struct OcerzVM *vm, OcerzJit *jit, JitBlock *x)
 
 /* groups laid out, blocks made, samples, samples in the first tier, promotions that waited for a probe, rounds the
    JIT lock was not to be had, blocks that stayed whole */
-void ocerz_jit_tier_stats(uint64_t out[11])
+void ocerz_jit_tier_stats(uint64_t out[15])
 {
+    out[11] = g_ls_made;
+    out[12] = g_ls_faults;
+    out[13] = g_ls_inexact;
+    out[14] = g_ls_marked;
     out[7] = g_tier_guards;
     out[8] = g_tier_hoists;
     out[9] = g_tier_words;

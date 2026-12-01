@@ -854,20 +854,21 @@ static void *tier_sampler_main(void *arg)
         if (log) {
             uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             if (t - said_at >= 1000000000ull) {
-                uint64_t s[11];
+                uint64_t s[15];
                 struct timeval tv;
                 ocerz_jit_tier_stats(s);
                 gettimeofday(&tv, NULL);
                 if (s[0] != said_groups || !said_at)
                     fprintf(stderr, "ocerz: TIER[%d] t=%lld.%03d groups=%llu blocks=%llu samples=%llu first_tier=%llu "
                                     "waits=%llu every=%uus rounds=%llu empty=%llu outside=%llu idle=%llu locked=%llu "
-                                    "whole=%llu guards=%llu hoists=%llu words=%llu x86=%llu\n", (int)getpid(), (long long)tv.tv_sec,
+                                    "whole=%llu guards=%llu hoists=%llu words=%llu x86=%llu orrs=%llu learned=%llu inexact=%llu marked=%llu\n", (int)getpid(), (long long)tv.tv_sec,
                             (int)(tv.tv_usec / 1000), (unsigned long long)s[0], (unsigned long long)s[1],
                             (unsigned long long)s[2], (unsigned long long)s[3], (unsigned long long)s[4],
                             (unsigned)(base * slow), (unsigned long long)rounds, (unsigned long long)empty,
                             (unsigned long long)outside, (unsigned long long)idle, (unsigned long long)s[5],
                             (unsigned long long)s[6], (unsigned long long)s[7], (unsigned long long)s[8],
-                            (unsigned long long)s[9], (unsigned long long)s[10]);
+                            (unsigned long long)s[9], (unsigned long long)s[10], (unsigned long long)s[11],
+                            (unsigned long long)s[12], (unsigned long long)s[13], (unsigned long long)s[14]);
                 said_groups = s[0];
                 said_at = t;
             }
@@ -961,11 +962,13 @@ void ocerz_tier_final(void)
     if (!g_tier_log)
         return;
     g_tier_log = 0;
-    uint64_t s[11];
+    uint64_t s[15];
     ocerz_jit_tier_stats(s);
-    fprintf(stderr, "ocerz: TIER[%d] end groups=%llu blocks=%llu samples=%llu first_tier=%llu waits=%llu whole=%llu\n",
+    fprintf(stderr, "ocerz: TIER[%d] end groups=%llu blocks=%llu samples=%llu first_tier=%llu waits=%llu whole=%llu "
+                    "orrs=%llu learned=%llu inexact=%llu marked=%llu\n",
             (int)getpid(), (unsigned long long)s[0], (unsigned long long)s[1], (unsigned long long)s[2],
-            (unsigned long long)s[3], (unsigned long long)s[4], (unsigned long long)s[6]);
+            (unsigned long long)s[3], (unsigned long long)s[4], (unsigned long long)s[6], (unsigned long long)s[11],
+            (unsigned long long)s[12], (unsigned long long)s[13], (unsigned long long)s[14]);
 }
 
 static void tier_start(OcerzVM *vm)
@@ -2623,6 +2626,26 @@ static void crash_handler(int sig, siginfo_t *si, void *ctx)
                     rip_exact = 0;
             }
 
+        }
+        /* An access translated with the orr alone (src/jit.c, "an orr for a guard") met an address above the low
+           window that lacks its bit: what faulted is that address plus the window's base.  The instruction is
+           marked, its block retired, and it runs once in the interpreter, which forms the address in full; if
+           the address is bad in its own right, that is where the guest's fault is then taken. */
+        if (in_jit && rip_exact && ocerz_low_spec_ok && ocerz_guest_base == 0) {
+            uint64_t ha = (uint64_t)(uintptr_t)si->si_addr;
+            /* in what is kept unmapped for this (ocerz_mem_init_low_shadow) nothing else can fault; anywhere else
+               above the window it counts only in a block that has such an access */
+            int kept = ha - (ocerz_low_base + OCERZ_LOW_LIMIT) < ocerz_low_base - OCERZ_LOW_LIMIT ||
+                       ha - (0x600000000000ull + ocerz_low_base) < (64ull << 30);
+            if ((ha & ocerz_low_base) && ha - ocerz_low_base >= OCERZ_LOW_LIMIT && ha < OCERZ_TOP_LO &&
+                ocerz_jit_note_lowspec_fault(fvm, hpc, fault_rip, ha, kept)) {
+                g_cur_cpu->rip = fault_rip;
+                g_cur_cpu->sig_repeat = 0;
+                g_cur_cpu->interp_once = 1;
+                ocerz_recov_note(4, fault_rip);
+                depth = 0;
+                siglongjmp(*g_sig_recover, 1);
+            }
         }
         uint64_t gs = g_cur_cpu->gs_base;
         uint64_t gaddr = ocerz_h2g(si->si_addr);

@@ -2129,6 +2129,64 @@ fi
 # is read-only the first time, and then reads and branches on them: Rosetta's flags and paths, in both layouts.
 run_golden_case dfault_flags tests/dynamic/fault_flags.c tests/dynamic/fault_flags.out
 run_low_golden_case dfault_flags_low tests/dynamic/fault_flags.c tests/dynamic/fault_flags.out
+# An orr for a guard (src/jit.c): with OCERZ_LOWSPEC=1 an access in the Wine layout is translated with the low
+# window's bit set and no test of the address, and one that meets an address above 12 GB without that bit faults
+# where nothing is mapped, which is how it is learned.  lowspec reaches a block below 12 GB, one near the top of
+# the address space and two above 12 GB that lack the bit through the same instructions, and stores to pages
+# made read-only: the sums and the fault addresses must be Rosetta's with the switch and without, -v must say
+# the ranges were reserved, and the log that instructions were learned.  The other low programs run that way too.
+lowspec_rerun() {
+    local bin="$1" golden="$2" name
+    name="$(basename "$bin")_lowspec${3:+_tier}"
+    if [ ! -x "$bin" ]; then
+        echo "FAIL $name (the earlier case left no program)"; fail=$((fail+1)); return
+    fi
+    export OCERZ_LOWSPEC=1
+    [ -n "${3:-}" ] && export OCERZ_TIER=2
+    run_bounded "$TMP/$name.out" "$TMP/$name.err" "$OCERZ" "$bin"
+    local got_code=$?
+    unset OCERZ_LOWSPEC OCERZ_TIER
+    if [ "$got_code" = 0 ] && cmp -s "$TMP/$name.out" "$golden"; then
+        echo "PASS $name"; pass=$((pass+1))
+    else
+        echo "FAIL $name (exit=$got_code; first difference: $(diff "$golden" "$TMP/$name.out" | sed -n 2p))"; fail=$((fail+1))
+    fi
+}
+if clang -arch x86_64 -O2 -Itests/guest -o "$TMP/dlowspec" tests/dynamic/lowspec.c \
+         -Wl,-no_pie -Wl,-pagezero_size,0x1000 -Wl,-image_base,0x200000000 2>/dev/null; then
+    run_bounded "$TMP/dlowspec.plain.out" "$TMP/dlowspec.plain.err" "$OCERZ" "$TMP/dlowspec"
+    plain_code=$?
+    export OCERZ_LOWSPEC=1 OCERZ_LOWSPEC_LOG=1
+    run_bounded "$TMP/dlowspec.spec.out" "$TMP/dlowspec.spec.err" "$OCERZ" -v "$TMP/dlowspec"
+    spec_code=$?
+    run_bounded "$TMP/dlowspec.nojit.out" "$TMP/dlowspec.nojit.err" "$OCERZ" -no-jit "$TMP/dlowspec"
+    nojit_code=$?
+    unset OCERZ_LOWSPEC OCERZ_LOWSPEC_LOG
+    reserved=$(grep -c "an address may be given the window's bit untested: yes" "$TMP/dlowspec.spec.err")
+    learned=$(grep -c 'LOWSPEC\[[0-9]*\] .* takes the guard from now on' "$TMP/dlowspec.spec.err")
+    if [ "$plain_code" = 0 ] && [ "$spec_code" = 0 ] && [ "$nojit_code" = 0 ] &&
+       cmp -s "$TMP/dlowspec.plain.out" tests/dynamic/lowspec.out && cmp -s "$TMP/dlowspec.spec.out" tests/dynamic/lowspec.out &&
+       cmp -s "$TMP/dlowspec.nojit.out" tests/dynamic/lowspec.out && [ "$reserved" -ge 1 ] && [ "$learned" -ge 1 ]; then
+        echo "PASS dlowspec (Rosetta's sums and fault addresses with and without the switch; $learned instructions learned)"; pass=$((pass+1))
+    else
+        echo "FAIL dlowspec (exit $plain_code, $spec_code, $nojit_code; reserved said $reserved times, want 1 or more; $learned learned, want 1 or more; first difference: $(diff tests/dynamic/lowspec.out "$TMP/dlowspec.spec.out" | sed -n 2p))"
+        fail=$((fail+1))
+    fi
+    lowspec_rerun "$TMP/dlowspec" tests/dynamic/lowspec.out tier
+else
+    echo "FAIL dlowspec (build)"; fail=$((fail+1))
+fi
+lowspec_rerun "$TMP/dind_many_low/dind_many_low" tests/dynamic/ind_many.out
+lowspec_rerun "$TMP/dind_many_low/dind_many_low" tests/dynamic/ind_many.out tier
+lowspec_rerun "$TMP/drep_string_low/drep_string_low" tests/dynamic/rep_string.out
+lowspec_rerun "$TMP/dcallret_fault_low/dcallret_fault_low" tests/guest/expect/callret_fault.out
+lowspec_rerun "$TMP/dfault_link_low/dfault_link_low" tests/guest/expect/fault_link.out
+lowspec_rerun "$TMP/dsmc_ras_low/dsmc_ras_low" tests/dynamic/smc_ras.out
+lowspec_rerun "$TMP/dsmc_chain_low/dsmc_chain_low" tests/dynamic/smc_chain.out
+lowspec_rerun "$TMP/dsmc_tbz_low/dsmc_tbz_low" tests/dynamic/smc_tbz.out
+lowspec_rerun "$TMP/dfault_flags_low/dfault_flags_low" tests/dynamic/fault_flags.out
+lowspec_rerun "$TMP/dtier_hot_low" tests/dynamic/tier_hot.out
+lowspec_rerun "$TMP/dtier_hot_low" tests/dynamic/tier_hot.out tier
 run_low_golden_case dslot_jump_low tests/dynamic/slot_jump.c tests/dynamic/slot_jump.out
 run_low_golden_case dwine_guard_low tests/dynamic/wine_guard.c tests/dynamic/wine_guard.out
 run_low_golden_case dlowstack_disp_low tests/dynamic/lowstack_disp.c tests/dynamic/lowstack_disp.out

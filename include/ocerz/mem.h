@@ -23,6 +23,9 @@ extern uint64_t ocerz_arena_hi;
 extern uint64_t ocerz_guest_slide;
 extern uint64_t ocerz_low_base;
 extern uint64_t ocerz_top_base;
+/* the low window's base is one bit and what a high address with that bit set by mistake would reach is kept
+   unmapped, so a translated access may set the bit without testing the address (src/jit.c, "an orr for a guard") */
+extern int ocerz_low_spec_ok;
 extern uint8_t *ocerz_commpage;
 extern uint8_t *ocerz_pin_map;
 
@@ -92,6 +95,10 @@ static inline int ocerz_host_in_guest_space(const void *haddr)
         if (h - ocerz_top_base < OCERZ_TOP_HI - OCERZ_TOP_LO)
             return 1;
         if (h - OCERZ_TOP_LO < OCERZ_COMMPAGE_HI - OCERZ_TOP_LO)
+            return 1;
+        /* an address above the window that was given the window's bit by mistake (ocerz_low_spec_ok): the guest's
+           access, to be learned and repeated in full */
+        if (ocerz_low_spec_ok && (h & ocerz_low_base) && h - ocerz_low_base >= OCERZ_LOW_LIMIT)
             return 1;
     }
     return h - ocerz_guest_base < ocerz_arena_hi;

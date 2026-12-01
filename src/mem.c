@@ -207,6 +207,7 @@ uint64_t ocerz_arena_hi;
 uint64_t ocerz_guest_slide;
 uint64_t ocerz_low_base;
 uint64_t ocerz_top_base;
+int ocerz_low_spec_ok;
 uint8_t *ocerz_commpage;
 
 static uint64_t bump_next;
@@ -1845,7 +1846,11 @@ int ocerz_mem_init_low_shadow(void)
         0x8000000000ull, 0x10000000000ull, 0x500000000ull, 0x600000000000ull,
     };
     uint64_t topsz = OCERZ_TOP_HI - OCERZ_TOP_LO;
-    uint64_t blocksz = OCERZ_LOW_LIMIT + topsz;
+    /* with OCERZ_LOWSPEC the top strip's shadow lies below the window, so that nothing but the window stands
+       at its base and everything above the window, to twice the base, can be kept unmapped (below) */
+    int spec = getenv("OCERZ_LOWSPEC") != NULL;
+    uint64_t strip = spec ? round_up(topsz) : 0;
+    uint64_t blocksz = spec ? strip + OCERZ_LOW_LIMIT : OCERZ_LOW_LIMIT + topsz;
     map_lock_acquire();
     if (ocerz_low_base) {
         map_lock_release();
@@ -1855,7 +1860,9 @@ int ocerz_mem_init_low_shadow(void)
     const char *env = getenv("OCERZ_LOWBASE");
     if (env && env[0]) {
         uint64_t want = strtoull(env, NULL, 0);
-        base = reserve_host_fixed(want, blocksz);
+        base = reserve_host_fixed(want - strip, blocksz);
+        if (base)
+            base += strip;
         if (base != want) {
             map_lock_release();
             OCERZ_FATAL("cannot reserve inherited low-shadow base %#llx\n",
@@ -1863,8 +1870,11 @@ int ocerz_mem_init_low_shadow(void)
             return OCERZ_ENOMEM;
         }
     } else {
-        for (size_t k = 0; k < sizeof candidates / sizeof candidates[0] && !base; k++)
-            base = reserve_host_fixed(candidates[k], blocksz);
+        for (size_t k = 0; k < sizeof candidates / sizeof candidates[0] && !base; k++) {
+            base = reserve_host_fixed(candidates[k] - strip, blocksz);
+            if (base)
+                base += strip;
+        }
         if (!base) {
             map_lock_release();
             OCERZ_FATAL("no host base accepts the %#llx-byte shadow block\n",
@@ -1879,8 +1889,25 @@ int ocerz_mem_init_low_shadow(void)
         map_lock_release();
         return OCERZ_ENOMEM;
     }
-    ocerz_top_base = base + OCERZ_LOW_LIMIT;
+    ocerz_top_base = spec ? base - strip : base + OCERZ_LOW_LIMIT;
     ocerz_low_base = base;
+    /*
+     * OCERZ_LOWSPEC=1: translated code may form a host address as addr | base without asking which side of
+     * 12 GB addr is on.  That is the window for an address below it and the address itself for one above it
+     * that has the bit already, as Wine's own high memory does.  For one above it without the bit the result
+     * is the address plus base, which must fault so that the access can be learned (ocerz_jit_note_lowspec_fault):
+     * everything from the window's end to twice the base is reserved and never mapped, and so is what stands
+     * that far above the system's small-object heap.  Only when the base is one bit and both could be had.
+     */
+    if (spec && !(base & (base - 1)) && base >= (OCERZ_LOW_LIMIT << 2)) {
+        uint64_t window_end = base + OCERZ_LOW_LIMIT;
+        uint64_t nano = 0x600000000000ull + base;
+        ocerz_low_spec_ok = reserve_host_fixed(window_end, 2 * base - window_end) == window_end &&
+                            reserve_host_fixed(nano, 64ull << 30) == nano;
+    }
+    if (spec)
+        OCERZ_LOG("low window: an address may be given the window's bit untested: %s\n",
+                  ocerz_low_spec_ok ? "yes" : "no, the window's base is not one bit or what must stay unmapped could not be reserved");
     map_lock_release();
     ocerz_low_fill_host_holes();
     OCERZ_LOG("low shadow window guest [0, %#llx) -> host %#llx; top strip [%#llx, %#llx) -> host %#llx\n",

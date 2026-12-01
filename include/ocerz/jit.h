@@ -109,7 +109,9 @@ const void *ocerz_jit_arm_site(const struct OcerzVM *vm, const void *host_pc);
 /* the second tier (src/jit.c, "two tiers"): whether it is on, and the host pcs n busy guest threads were sampled at */
 int ocerz_jit_tier_on(void);
 int ocerz_jit_tier_feed(struct OcerzVM *vm, const void *const *pcs, int n);
-void ocerz_jit_tier_stats(uint64_t out[11]);
+void ocerz_jit_tier_stats(uint64_t out[15]);
+int ocerz_jit_note_lowspec_fault(struct OcerzVM *vm, const void *host_pc, uint64_t fault_rip, uint64_t host_addr,
+                                 int kept);
 void ocerz_jit_postfork_child(void);
 uint64_t ocerz_jit_thread_mark(void);
 void ocerz_jit_thread_restore(uint64_t mark);
