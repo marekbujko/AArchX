@@ -8282,6 +8282,16 @@ int ocerz_dyld_run(struct OcerzVM *vm, const char *path, int argc, char **argv, 
                 g_native_miss_n + g_native_miss_dropped);
         fprintf(stderr, "ocerz: native: to run it translated instead, supply an x86_64 build at $OCERZ_GUEST_ROOT%s (JIT, no Rosetta needed)\n",
                 " or runtime/guest beside ocerz");
+        /* the plain way out, which the line above does not name: the x86_64 system libraries this Mac keeps for
+           Rosetta have every one of these, Swift's among them */
+        if (ocerz_cache_dir())
+            fprintf(stderr, "ocerz: native: or run it without -native: cache mode uses this Mac's own x86_64 system libraries, which have them\n");
+        int swift_missing = 0;
+        for (int i = 0; i < g_native_miss_n; i++)
+            swift_missing += is_swift_name(g_native_miss[i].sym);
+        if (swift_missing && ocerz_cache_dir() && !ocerz_cacheguest_enabled())
+            fprintf(stderr, "ocerz: native: %d of them are Swift; OCERZ_NATIVE_CACHE_SWIFT=1 takes Swift libraries from those same"
+                            " x86_64 libraries and runs them translated (experimental)\n", swift_missing);
         for (int i = 0; i < g_native_miss_n; i++)
             if (strcmp(g_native_miss[i].lib, "/usr/lib/libstdc++.6.dylib") == 0) {
                 fprintf(stderr, "ocerz: native: libstdc++ is GCC's C++ runtime; bash tools/fetch_guest_gnu_cxx.sh fetches"
