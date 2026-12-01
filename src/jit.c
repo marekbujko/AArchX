@@ -11726,6 +11726,50 @@ static void l0_fixed_restore(A64Buf *b)
     l0_fixed_map();
 }
 
+/*
+ * A self-loop's back edge is also its stop patch: retiring the block, or a
+ * stop request, turns the branch to the loop head into one to the stop target,
+ * which stores the head's rip and leaves.  The back edge keeps the fixed lanes
+ * and the cached ymm halves live and never flushes them (l0_fixed_restore), and
+ * the fall-through flushes them and runs the FP batch's NaN check before
+ * leaving; the stop target is reached from the back edge, past both, so it does
+ * the same itself.  When only process exit used the stop patch nothing was
+ * lost; once the second tier retired loops while a thread ran them, the next
+ * block started from the guest's xmm registers as they were at the loop's
+ * entry, and a double loop of 30 million rounds came out different in every
+ * run.  stop_flush_note runs at the back edge, before the fall-through clears
+ * the batch's exit state; stop_flush_emit right at the stop target.
+ */
+static struct { uint16_t fpb_mask; int fpb_batch, fpb_end, valid; } g_stop_flush;
+static void stop_flush_note(void)
+{
+    g_stop_flush.fpb_mask = g_fpb_exit_mask;
+    g_stop_flush.fpb_batch = g_fpb_exit_batch;
+    g_stop_flush.fpb_end = g_fpb_exit_end;
+    g_stop_flush.valid = 1;
+}
+static void stop_flush_emit(A64Buf *b)
+{
+    if (!g_stop_flush.valid)
+        return;
+    g_stop_flush.valid = 0;
+    if (g_l0_fixed) {
+        l0_fixed_map();
+        l0_flush_all(b);
+    }
+    yc_flush_from(b, 0xffff);
+    if (g_stop_flush.fpb_mask) {
+        uint16_t m = g_fpb_exit_mask;
+        int bt = g_fpb_exit_batch, en = g_fpb_exit_end;
+        g_fpb_exit_mask = g_stop_flush.fpb_mask;
+        g_fpb_exit_batch = g_stop_flush.fpb_batch;
+        g_fpb_exit_end = g_stop_flush.fpb_end;
+        fpb_emit_exit_check(b);
+        g_fpb_exit_mask = m;
+        g_fpb_exit_batch = bt;
+        g_fpb_exit_end = en;
+    }
+}
 static void l0_fixed_backedge(A64Buf *b)
 {
     if (g_l0_fixed)
@@ -18261,6 +18305,7 @@ static int emit_cmp_test_jcc(A64Buf *b, const X86Insn *producer,
         else                       a64_cbnz(b, cbz_sf, cbz_rn, (int32_t)(g_loop_entry - g_stop_patch));
     } else
         a64_bcond(b, taken_cond, (int32_t)(g_loop_entry - g_stop_patch));
+    stop_flush_note();
     l0_fixed_fallthrough(b);
     fpb_emit_exit_check(b);
 
@@ -18287,6 +18332,7 @@ static int emit_cmp_test_jcc(A64Buf *b, const X86Insn *producer,
     }
 
     g_stop_target = a64_label(b);
+    stop_flush_emit(b);
     if (!pre_rec && (g_no_xlive || xlive_succ_live(g_xlat_jit, taken) != 0)) {
         if (producer->op == OCERZ_OP_CMP) {
             if (rec_imm_pending) a64_mov_imm64(b, JT1, rec_imm);
@@ -18391,6 +18437,7 @@ static int emit_incdec_jcc(A64Buf *b, const X86Insn *producer,
         l0_fixed_backedge(b);
         g_stop_patch = a64_label(b);
         a64_bcond(b, taken_cond, (int32_t)(g_loop_entry - g_stop_patch));
+        stop_flush_note();
         l0_fixed_fallthrough(b);
         fpb_emit_exit_check(b);
         uint32_t *pb = emit_incdec_jcc_arm(b, producer, fall, fall <= g_self_rip, body_edge, -1, epilogue_sites, n_epi, NULL);
@@ -18401,6 +18448,7 @@ static int emit_incdec_jcc(A64Buf *b, const X86Insn *producer,
         g_jcc_edge[0].pin_class = body_edge ? (uint8_t)edge_class : 0;
         g_n_jcc_edges = 1;
         g_stop_target = a64_label(b);
+        stop_flush_emit(b);
         a64_mov_imm64(b, JT0, taken);
         a64_str(b, 8, JT0, 20, RIP_OFF);
         a64_mov_imm64(b, 0, OCERZ_STEP_OK);
@@ -18944,6 +18992,7 @@ static int emit_ifconv_diamond(A64Buf *b, const X86Insn *test,
     l0_fixed_backedge(b);
     g_stop_patch = a64_label(b);
     a64_bcond(b, self_cond, (int32_t)(g_loop_entry - g_stop_patch));
+    stop_flush_note();
     l0_fixed_fallthrough(b);
     fpb_emit_exit_check(b);
 
@@ -18954,6 +19003,7 @@ static int emit_ifconv_diamond(A64Buf *b, const X86Insn *test,
         body_edge, JT0, epilogue_sites, n_epi, NULL);
 
     g_stop_target = a64_label(b);
+    stop_flush_emit(b);
     emit_gpr_rd(b, 1, JT1, ld->reg);
     emit_defer_flags(b,
         ocerz_cc_pack(latch->op == OCERZ_OP_INC ? OCERZ_CC_INC
@@ -18996,6 +19046,7 @@ static int emit_jcc(A64Buf *b, const X86Insn *insn, uint32_t **epilogue_sites, i
         l0_fixed_backedge(b);
         g_stop_patch = a64_label(b);
         a64_bcond(b, direct, (int32_t)(g_loop_entry - g_stop_patch));
+        stop_flush_note();
         l0_fixed_fallthrough(b);
         fpb_emit_exit_check(b);
         int edge_class = body_edge_pin_class();
@@ -19008,6 +19059,7 @@ static int emit_jcc(A64Buf *b, const X86Insn *insn, uint32_t **epilogue_sites, i
         g_jcc_edge[0].pin_class = body_edge ? (uint8_t)edge_class : 0;
         g_n_jcc_edges = 1;
         g_stop_target = a64_label(b);
+        stop_flush_emit(b);
         a64_mov_imm64(b, JT0, taken);
         a64_str(b, 8, JT0, 20, RIP_OFF);
         emit_materialize(b);
@@ -19030,6 +19082,7 @@ static int emit_jcc(A64Buf *b, const X86Insn *insn, uint32_t **epilogue_sites, i
         l0_fixed_backedge(b);
         g_stop_patch = a64_label(b);
         a64_bcond(b, A64_EQ, (int32_t)(g_loop_entry - g_stop_patch));
+        stop_flush_note();
         l0_fixed_fallthrough(b);
         fpb_emit_exit_check(b);
         {
@@ -19044,6 +19097,7 @@ static int emit_jcc(A64Buf *b, const X86Insn *insn, uint32_t **epilogue_sites, i
             g_n_jcc_edges = 1;
         }
         g_stop_target = a64_label(b);
+        stop_flush_emit(b);
         a64_mov_imm64(b, 0, OCERZ_STEP_OK);
         epilogue_sites[*n_epi] = a64_label(b);
         a64_b(b, 0);
@@ -19111,9 +19165,11 @@ static int emit_jmp(A64Buf *b, const X86Insn *insn, uint32_t **epilogue_sites, i
         l0_fixed_backedge(b);
         g_stop_patch = a64_label(b);
         a64_b(b, (int32_t)(g_loop_entry - g_stop_patch));
+        stop_flush_note();
         l0_fixed_fallthrough(b);
         fpb_emit_exit_check(b);
         g_stop_target = a64_label(b);
+        stop_flush_emit(b);
         a64_mov_imm64(b, JT0, target);
         a64_str(b, 8, JT0, 20, RIP_OFF);
         a64_mov_imm64(b, 0, OCERZ_STEP_OK);

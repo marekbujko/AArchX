@@ -2099,6 +2099,29 @@ tier_rerun "$TMP/dsmc_ras_low/dsmc_ras_low" tests/dynamic/smc_ras.out
 tier_rerun "$TMP/dsmc_chain_low/dsmc_chain_low" tests/dynamic/smc_chain.out
 tier_rerun "$TMP/dsmc_tbz_low/dsmc_tbz_low" tests/dynamic/smc_tbz.out
 tier_rerun "$TMP/dx87_arith" tests/dynamic/x87_arith.out
+# A double loop the second tier lays out again while a thread runs it: the loop's stop target has to write its lanes
+# back to the xmm registers as its own exit does (stop_flush_emit in src/jit.c), or the copy starts from the values
+# the loop was entered with.  The sampler is fast here so that it finds the loop running; the sums are Rosetta's.
+if clang -arch x86_64 -O1 -o "$TMP/dtier_fp_loop" tests/dynamic/tier_fp_loop.c 2>/dev/null; then
+    for mode in cache native; do
+        export OCERZ_TIER_USEC=500
+        if [ "$mode" = native ]; then
+            run_bounded "$TMP/dtier_fp_loop.$mode.out" "$TMP/dtier_fp_loop.$mode.err" "$OCERZ" -native "$TMP/dtier_fp_loop"
+        else
+            run_bounded "$TMP/dtier_fp_loop.$mode.out" "$TMP/dtier_fp_loop.$mode.err" "$OCERZ" "$TMP/dtier_fp_loop"
+        fi
+        got_code=$?
+        unset OCERZ_TIER_USEC
+        if [ "$got_code" = 0 ] && cmp -s "$TMP/dtier_fp_loop.$mode.out" tests/dynamic/tier_fp_loop.out; then
+            echo "PASS dtier_fp_loop-$mode"; pass=$((pass+1))
+        else
+            echo "FAIL dtier_fp_loop-$mode (exit=$got_code; first difference: $(diff tests/dynamic/tier_fp_loop.out "$TMP/dtier_fp_loop.$mode.out" | sed -n 2p))"
+            fail=$((fail+1))
+        fi
+    done
+else
+    echo "FAIL dtier_fp_loop (build)"; fail=$((fail+1))
+fi
 if clang -arch x86_64 -O1 -o "$TMP/dtier_hot" tests/dynamic/tier_hot.c 2>/dev/null &&
    clang -arch x86_64 -O1 -Itests/guest -o "$TMP/dtier_hot_low" tests/dynamic/tier_hot.c \
          -Wl,-no_pie -Wl,-pagezero_size,0x1000 -Wl,-image_base,0x200000000 2>/dev/null; then
