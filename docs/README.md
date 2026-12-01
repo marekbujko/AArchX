@@ -1,3 +1,8 @@
+---
+title: AArchX documentation
+permalink: /docs.html
+---
+
 # AArchX documentation
 
 **New here?** Start with the [Atlas](atlas/) — a guided mental model of the source for contributors: the vocabulary from zero, then how a program flows through the translator, why each mechanism exists, and how to read the diagnostics. No C required.
