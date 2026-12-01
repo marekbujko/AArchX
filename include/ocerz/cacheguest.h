@@ -76,6 +76,9 @@ int ocerz_cacheguest_mapped(uint64_t slid);
 uint64_t ocerz_cacheguest_peek_pointer(uint64_t slid);
 const char *ocerz_cacheguest_peek_cstr(uint64_t slid);
 
+/* whether a cache image exports Swift names */
+int ocerz_cacheguest_exports_swift(int image);
+
 /* the nth other name a member of libSystem re-exports export `name` of image `image` under (libsystem_c's
    strncmp for libsystem_platform's _platform_strncmp), or NULL */
 const char *ocerz_cacheguest_alias(int image, const char *name, int nth);

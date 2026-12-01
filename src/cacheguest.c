@@ -602,13 +602,46 @@ static int cg_trie_alias(const char *path)
     return -1;
 }
 
+static uint32_t cg_hash(const char *s)
+{
+    uint32_t h = 2166136261u;
+    while (*s)
+        h = (h ^ (uint8_t)*s++) * 16777619u;
+    return h;
+}
+
+/* image paths in an open-addressed table of 1 + index, built once */
+static uint32_t *g_cg_path_index;
+static uint32_t g_cg_path_mask;
+
+static void cg_build_path_index(void)
+{
+    uint32_t cap = 1;
+    while (cap < g_cg.nimages * 2)
+        cap <<= 1;
+    g_cg_path_index = calloc(cap, sizeof *g_cg_path_index);
+    if (!g_cg_path_index)
+        return;
+    g_cg_path_mask = cap - 1;
+    for (uint32_t i = 0; i < g_cg.nimages; i++) {
+        uint32_t s = cg_hash(g_cg.img[i].path) & g_cg_path_mask;
+        while (g_cg_path_index[s])
+            s = (s + 1) & g_cg_path_mask;
+        g_cg_path_index[s] = i + 1;
+    }
+}
+
 int ocerz_cacheguest_find(const char *path)
 {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
     if (g_cg.state <= 0 || !path || path[0] != '/')
         return -1;
-    for (uint32_t i = 0; i < g_cg.nimages; i++)
-        if (strcmp(g_cg.img[i].path, path) == 0)
-            return (int)i;
+    pthread_once(&once, cg_build_path_index);
+    if (g_cg_path_index) {
+        for (uint32_t s = cg_hash(path) & g_cg_path_mask; g_cg_path_index[s]; s = (s + 1) & g_cg_path_mask)
+            if (strcmp(g_cg.img[g_cg_path_index[s] - 1].path, path) == 0)
+                return (int)g_cg_path_index[s] - 1;
+    }
     return cg_trie_alias(path);
 }
 
@@ -1221,6 +1254,73 @@ uint64_t ocerz_cacheguest_peek_pointer(uint64_t slid)
 const char *ocerz_cacheguest_peek_cstr(uint64_t slid)
 {
     return g_cg.slid ? cg_cstr(slid - g_cg.slide) : NULL;
+}
+
+/* whether an image's export trie has a node for the prefix _$s, that is, whether it exports Swift names */
+int ocerz_cacheguest_exports_swift(int image)
+{
+    static uint8_t *known;
+    if (g_cg.state <= 0 || image < 0 || (uint32_t)image >= g_cg.nimages)
+        return 0;
+    if (!known)
+        known = calloc(g_cg.nimages, 1);
+    if (known && known[image])
+        return known[image] - 1;
+    int answer = 0;
+    {
+    size_t len = 0;
+    uint8_t *slice = ocerz_cacheguest_slice(image, &len);
+    if (!slice)
+        return 0;
+    int found = 0;
+    uint32_t ncmds = cg_rd32(slice + 16);
+    const uint8_t *lc = slice + 32;
+    uint32_t toff = 0, tsize = 0;
+    for (uint32_t i = 0; i < ncmds; i++, lc += cg_rd32(lc + 4)) {
+        if (cg_rd32(lc) == LC_DYLD_EXPORTS_TRIE) {
+            toff = cg_rd32(lc + 8);
+            tsize = cg_rd32(lc + 12);
+        }
+    }
+    const uint8_t *start = slice + toff, *end = start + tsize, *p = start;
+    const char *want = "_$s";
+    while (tsize && p < end && !found) {
+        uint64_t term = cg_uleb(&p, end);
+        if (*want == '\0') {
+            found = 1;
+            break;
+        }
+        if (term > (uint64_t)(end - p))
+            break;
+        p += term;
+        if (p >= end)
+            break;
+        uint8_t children = *p++;
+        const uint8_t *next = NULL;
+        for (uint8_t c = 0; c < children && p < end; c++) {
+            const char *edge = (const char *)p;
+            size_t elen = strnlen(edge, (size_t)(end - p));
+            p += elen + 1;
+            uint64_t child = cg_uleb(&p, end);
+            size_t rest = strlen(want);
+            size_t common = elen < rest ? elen : rest;
+            if (!next && strncmp(want, edge, common) == 0) {
+                if (elen >= rest)
+                    found = 1;
+                want += common;
+                next = start + child;
+            }
+        }
+        if (!next)
+            break;
+        p = next;
+    }
+    free(slice);
+    answer = found;
+    }
+    if (known)
+        known[image] = (uint8_t)(answer + 1);
+    return answer;
 }
 
 /* ---- re-exported aliases ----

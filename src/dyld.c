@@ -793,6 +793,7 @@ typedef struct DynImage {
     uint64_t ext_lo, ext_hi, ext_xlo, ext_xhi;
     uint64_t tc_ident;           /* ocerz_dyld_image_ident's answer, 0 until asked */
     int cache_image;             /* 1 + its index in the x86_64 cache when mapped there (src/cacheguest.c), else 0 */
+    int cache_half;              /* that image is the Swift half of a library native mode also synthesizes */
 } DynImage;
 
 #define DYN_DIMG_MAX 2048   /* VLC 2.2 alone loads 301 plugins */
@@ -1867,6 +1868,8 @@ static void native_miss_add(const char *lib, const char *sym, const char *from)
 
 static uint64_t main_image_resolve_ex(const char *sym, int *found);
 static int native_guest_path(const char *name, char *out, size_t n);
+static DynImage *cacheguest_half(OcerzCache *cache, DynImage *vd);
+static int is_swift_name(const char *name);
 
 /* An import whose crossing is guest code of runtime/guest's: libSystem's
    unwinder calls belong to libunwind, and libobjc's exception calls are made of
@@ -2308,7 +2311,12 @@ static uint64_t resolve_import(OcerzCache *cache, DynImage *img, const char *nam
                         dep = dimg_find_by_install_name(ex);
                 }
             }
-            if (dep) {
+            if (dep && dep->is_virtual && is_swift_name(name)) {
+                DynImage *half = cacheguest_half(cache, dep);
+                if (half)
+                    value = ocerz_image_self_resolve_ex(half, name, &found);
+            }
+            if (dep && !found) {
                 native_guest_runtime_for(cache, img, dep, name);
                 int overlay_found = 0;
                 uint64_t overlay_value = native_foundation_overlay_resolve(cache, img, dep, name,
@@ -4623,10 +4631,11 @@ static uint64_t virt_slot_of(void *ctx, const char *export_name)
  * libraries are all loaded.  An alias of an image already taken returns that
  * image.
  */
-static DynImage *load_cache_guest(OcerzCache *cache, const char *install_name, DynImage *loader,
-                                  const RpathList *rpaths)
+static void cacheguest_prepare_half(DynImage *d);
+
+static DynImage *load_cache_image(OcerzCache *cache, int ci, const char *install_name, DynImage *loader,
+                                  const RpathList *rpaths, int half)
 {
-    int ci = ocerz_cacheguest_find(install_name);
     if (ci < 0)
         return NULL;
     for (int i = 0; i < g_dimgs_n; i++)
@@ -4656,7 +4665,8 @@ static DynImage *load_cache_guest(OcerzCache *cache, const char *install_name, D
     d->slide = ocerz_cacheguest_slide();
     d->load_base = ocerz_cacheguest_header(ci);
     snprintf(d->path, sizeof d->path, "%s", ocerz_cacheguest_path(ci));
-    snprintf(d->install_name, sizeof d->install_name, "%s", install_name);
+    snprintf(d->install_name, sizeof d->install_name, half ? "%s (Swift)" : "%s", install_name);
+    d->cache_half = half;
     const uint8_t *lc = buf + sizeof(struct mach_header_64);
     for (uint32_t i = 0; i < rd32(buf + 16); i++, lc += rd32(lc + 4))
         if (rd32(lc) == LC_SEGMENT_64 && d->seg_count < DYN_SEG_MAX)
@@ -4677,9 +4687,155 @@ static DynImage *load_cache_guest(OcerzCache *cache, const char *install_name, D
     free(merged);
     d->seq = ++g_dimg_seq;
     dimg_changed();
+    if (half)
+        cacheguest_prepare_half(d);
     if (!g_ndl.active)
         canonicalize_objc_selrefs(d);
     return d;
+}
+
+static DynImage *load_cache_guest(OcerzCache *cache, const char *install_name, DynImage *loader,
+                                  const RpathList *rpaths)
+{
+    return load_cache_image(cache, ocerz_cacheguest_find(install_name), install_name, loader, rpaths, 0);
+}
+
+/*
+ * The Swift half of a library native mode synthesizes.  Foundation's Swift
+ * interface, Data, its protocols and the rest, is inside the Foundation binary
+ * next to its Objective-C half, which native mode answers with the host's own
+ * Foundation; on macOS 27 /usr/lib/swift/libswiftFoundation.dylib only
+ * re-exports it.  So the cache's x86_64 Foundation is mapped as well, as a
+ * second image of the same library, and the Swift names a guest imports from
+ * it, the ones the database cannot answer, bind there, while everything else
+ * still binds to the synthesized library, which keeps the lower index and so
+ * answers every lookup by name.  The half's Objective-C classes that are not
+ * Swift classes are the host's own classes in x86 form: each pointer the half
+ * holds to one, a Swift subclass's superclass, a class reference, an instance
+ * isa, is pointed at the host class of the same name, and the bridge defines
+ * only its Swift classes, adds none of its categories and runs none of its
+ * +load methods (ocerz_objcbridge_swift_only); its initializers do not run,
+ * since the host's Foundation has initialized itself, and Swift code
+ * initializes its globals as it first touches them.
+ */
+typedef struct HalfClassMap {
+    uint64_t *key, *val;
+    uint32_t cap, n;
+} HalfClassMap;
+
+static void half_map_put(HalfClassMap *m, uint64_t k, uint64_t v)
+{
+    if (!k || !v || m->n * 2 >= m->cap)
+        return;
+    for (uint32_t s = (uint32_t)(k >> 3) & (m->cap - 1);; s = (s + 1) & (m->cap - 1)) {
+        if (!m->key[s] || m->key[s] == k) {
+            m->n += !m->key[s];
+            m->key[s] = k;
+            m->val[s] = v;
+            return;
+        }
+    }
+}
+
+static uint64_t half_map_get(const HalfClassMap *m, uint64_t k)
+{
+    for (uint32_t s = (uint32_t)(k >> 3) & (m->cap - 1); m->key[s]; s = (s + 1) & (m->cap - 1))
+        if (m->key[s] == k)
+            return m->val[s];
+    return 0;
+}
+
+static void half_redirect_slot(void *ctx, uint64_t location, uint64_t target)
+{
+    const HalfClassMap *m = ctx;
+    uint64_t native = target ? half_map_get(m, target) : 0;
+    if (native && rd64((const uint8_t *)ocerz_g2h(location)) == target)
+        wr64((uint8_t *)ocerz_g2h(location), native);
+}
+
+static void cacheguest_prepare_half(DynImage *d)
+{
+    static void *(*get_class)(const char *);
+    static void *(*class_of)(void *);
+    if (!get_class) {
+        get_class = (void *(*)(const char *))dlsym(RTLD_DEFAULT, "objc_getClass");
+        class_of = (void *(*)(void *))dlsym(RTLD_DEFAULT, "object_getClass");
+    }
+    const uint8_t *h = (const uint8_t *)ocerz_g2h(d->load_base);
+    ocerz_objcbridge_swift_only(h);
+    HalfClassMap m = { 0 };
+    m.cap = 1u << 14;
+    m.key = calloc(m.cap, sizeof *m.key);
+    m.val = calloc(m.cap, sizeof *m.val);
+    if (!m.key || !m.val || !get_class || !class_of) {
+        free(m.key);
+        free(m.val);
+        return;
+    }
+    unsigned redirected = 0, missing = 0;
+    uint32_t ncmds = rd32(h + 16);
+    const uint8_t *lc = h + sizeof(struct mach_header_64);
+    for (uint32_t i = 0; i < ncmds; i++, lc += rd32(lc + 4)) {
+        if (rd32(lc) != LC_SEGMENT_64)
+            continue;
+        const uint8_t *sec = lc + 72;
+        for (uint32_t s = 0; s < rd32(lc + 64); s++, sec += 80) {
+            if (strncmp((const char *)sec, "__objc_classlist", 16) != 0)
+                continue;
+            uint64_t lo = rd64(sec + 32) + d->slide, n = rd64(sec + 40);
+            for (uint64_t at = lo; at + 8 <= lo + n; at += 8) {
+                uint64_t cls = rd64((const uint8_t *)ocerz_g2h(at));
+                if (!cls || !ocerz_cacheguest_mapped(cls))
+                    continue;
+                uint64_t bits = rd64((const uint8_t *)ocerz_g2h(cls + 32));
+                uint64_t ro = bits & 0x00007ffffffffff8ull;
+                if (bits & 3)
+                    continue;
+                uint64_t name = ro && ocerz_cacheguest_mapped(ro) ? rd64((const uint8_t *)ocerz_g2h(ro + 24)) : 0;
+                void *native = name && ocerz_cacheguest_mapped(name) ? get_class((const char *)ocerz_g2h(name)) : NULL;
+                if (!native) {
+                    missing++;
+                    continue;
+                }
+                half_map_put(&m, cls, ocerz_h2g(native));
+                half_map_put(&m, rd64((const uint8_t *)ocerz_g2h(cls)), ocerz_h2g(class_of(native)));
+                redirected++;
+            }
+        }
+    }
+    char name[17];
+    uint64_t vmaddr = 0, vmsize = 0;
+    for (int s = 0; ocerz_cacheguest_segment(d->cache_image - 1, s, name, &vmaddr, &vmsize); s++)
+        if (strncmp(name, "__DATA", 6) == 0 || strncmp(name, "__AUTH", 6) == 0)
+            ocerz_cacheguest_each_slot(vmaddr, vmaddr + vmsize, half_redirect_slot, &m);
+    if (ocerz_cacheguest_logging())
+        fprintf(stderr, "ocerz: cacheguest: %s: %u Objective-C classes are the host's, %u have no host class\n",
+                d->install_name, redirected, missing);
+    free(m.key);
+    free(m.val);
+}
+
+/* The Swift half of the synthesized library vd, loaded on first need; NULL when vd has no image in the cache
+   that exports Swift names, or cache guests are off. */
+static DynImage *cacheguest_half(OcerzCache *cache, DynImage *vd)
+{
+    if (!vd || !vd->is_virtual || !ocerz_cacheguest_enabled())
+        return NULL;
+    int ci = ocerz_cacheguest_find(vd->install_name);
+    if (ci < 0)
+        return NULL;
+    for (int i = 0; i < g_dimgs_n; i++)
+        if (g_dimgs[i].cache_image == ci + 1)
+            return &g_dimgs[i];
+    if (!ocerz_cacheguest_exports_swift(ci))
+        return NULL;
+    DynImage *loader = g_main_loading ? g_main_loading : g_main_dimg_valid ? &g_main_dimg : vd;
+    return load_cache_image(cache, ci, vd->install_name, loader, NULL, 1);
+}
+
+static int is_swift_name(const char *name)
+{
+    return name && name[0] == '_' && name[1] == '$' && (name[2] == 's' || name[2] == 'S');
 }
 
 /* The loaded image that answers the exports of cache image ci when ci itself is not mapped as a guest: the
@@ -4714,7 +4870,7 @@ static DynImage *cacheguest_answerer(int ci)
 typedef struct CacheBindCtx {
     DynImage *answerer;
     int image;
-    unsigned bound, missed, missed_got;
+    unsigned bound, missed, missed_got, kept;
 } CacheBindCtx;
 
 /* whether a library native mode synthesizes answers a name with nothing but a stub */
@@ -4752,6 +4908,17 @@ static int cacheguest_bind_use(void *vctx, const char *name, uint64_t location, 
     CacheBindCtx *c = vctx;
     int found = 0;
     uint64_t value = cacheguest_resolve(c, name, &found);
+    if ((!found || cacheguest_native_stub(c->answerer, name)) && c->answerer->is_virtual) {
+        /* the library's Swift half, mapped where this use already points, answers what the database cannot */
+        DynImage *half = is_swift_name(name) ? cacheguest_half(g_run_cache, c->answerer) : NULL;
+        for (int i = 0; !half && i < g_dimgs_n; i++)
+            if (g_dimgs[i].cache_half && g_dimgs[i].cache_image == c->image + 1)
+                half = &g_dimgs[i];
+        if (half && half->cache_image == c->image + 1) {
+            c->kept++;
+            return 0;
+        }
+    }
     if (!found) {
         if (got) {
             c->missed_got++;
@@ -4813,21 +4980,26 @@ static void cacheguest_bind_all(OcerzCache *cache, DynImage *loader)
     if (!dimg_find_by_install_name("/usr/lib/system/libcorecrypto.dylib") &&
         ocerz_cacheguest_wants("/usr/lib/system/libcorecrypto.dylib"))
         load_cache_guest(cache, "/usr/lib/system/libcorecrypto.dylib", loader, NULL);
-    unsigned bound = 0, missed = 0, missed_got = 0;
-    int n = ocerz_cacheguest_count();
-    for (int ci = 0; ci < n; ci++) {
-        DynImage *answerer = cacheguest_answerer(ci);
-        if (!answerer)
-            continue;
-        CacheBindCtx c = { answerer, ci, 0, 0, 0 };
-        ocerz_cacheguest_each_use(ci, cacheguest_bind_use, &c);
-        bound += c.bound;
-        missed += c.missed;
-        missed_got += c.missed_got;
-    }
+    unsigned bound = 0, missed = 0, missed_got = 0, kept = 0;
+    int n = ocerz_cacheguest_count(), before;
+    do {
+        before = g_dimgs_n;
+        bound = missed = missed_got = kept = 0;
+        for (int ci = 0; ci < n; ci++) {
+            DynImage *answerer = cacheguest_answerer(ci);
+            if (!answerer)
+                continue;
+            CacheBindCtx c = { answerer, ci, 0, 0, 0, 0 };
+            ocerz_cacheguest_each_use(ci, cacheguest_bind_use, &c);
+            bound += c.bound;
+            missed += c.missed;
+            missed_got += c.missed_got;
+            kept += c.kept;
+        }
+    } while (g_dimgs_n != before);
     if (ocerz_cacheguest_logging())
-        fprintf(stderr, "ocerz: cacheguest: %u uses bound to native answers, %u data uses and %u shared GOT slots"
-                        " without one\n", bound, missed, missed_got);
+        fprintf(stderr, "ocerz: cacheguest: %u uses bound to native answers, %u kept for Swift halves, %u data uses"
+                        " and %u shared GOT slots without one\n", bound, kept, missed, missed_got);
     if (ocerz_cacheguest_logging() >= 2) {
         for (int i = 0; i < g_dimgs_n; i++) {
             if (!g_dimgs[i].cache_image)
@@ -7275,7 +7447,7 @@ static uint64_t ndl_dlopen_locked(struct OcerzVM *vm, const char *path, int mode
     protect_ro_flush();
     for (int i = 0; i < n && !vm->exited; i++) {
         ocerz_objcbridge_run_image_loads(vm, (const uint8_t *)ocerz_g2h(order[i]->load_base), stack_top);
-        if (!vm->exited)
+        if (!vm->exited && !order[i]->cache_half)
             run_image_inits(vm, order[i]->load_base, g_native_init_args, stack_top);
     }
     return top->load_base | first;
@@ -7950,6 +8122,7 @@ int ocerz_dyld_run(struct OcerzVM *vm, const char *path, int argc, char **argv, 
         }
     }
     protect_ro_segments(&img);
+    cacheguest_bind_all(&cache, &img);   /* a Swift half the program's own imports loaded, and what it brought */
 
     if (ocerz_native_check) {
         int rc = native_check_report(path);
@@ -8173,7 +8346,8 @@ int ocerz_dyld_run(struct OcerzVM *vm, const char *path, int argc, char **argv, 
         if (loaded > 1 && !getenv("OCERZ_NO_INIT_SEQ"))
             qsort(order, (size_t)loaded, sizeof order[0], ndl_seq_cmp);
         for (int i = 0; i < loaded && !vm->exited; i++)
-            run_image_inits(vm, order[i]->load_base, nia, fr.stack_top);
+            if (!order[i]->cache_half)
+                run_image_inits(vm, order[i]->load_base, nia, fr.stack_top);
         if (!vm->exited)
             run_image_inits(vm, img.load_base, nia, fr.stack_top);
         if (vm->exited)

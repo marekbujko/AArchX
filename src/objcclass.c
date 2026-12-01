@@ -825,6 +825,7 @@ typedef struct OcDead {
 
 static pthread_mutex_t g_oc_lock = PTHREAD_MUTEX_INITIALIZER;
 static OcMap g_oc_images;
+static OcMap g_oc_swift_only;
 static OcMap g_oc_classes;
 static OcMap g_oc_protocols;
 static OcMap g_oc_skipped;
@@ -1755,14 +1756,20 @@ int ocerz_objcbridge_define_images(const uint8_t *const *mhs, const int64_t *sli
         for (int i = 0; i < n; i++) {
             if (!take[i])
                 continue;
-            for (uint64_t off = 0; off + 8 <= im[i].classlist.size; off += 8, k++) {
-                classes[k] = oc_word(im[i].classlist.addr + off);
+            int swift_only = oc_map_find(&g_oc_swift_only, (uint64_t)(uintptr_t)mhs[i]) != NULL;
+            for (uint64_t off = 0; off + 8 <= im[i].classlist.size; off += 8) {
+                uint64_t cls = oc_word(im[i].classlist.addr + off);
                 OcerzObjcClass c;
-                ocerz_objc_read_class(classes[k], &c);
+                ocerz_objc_read_class(cls, &c);
+                if (swift_only && !c.swift)
+                    continue;
+                classes[k] = cls;
                 supers[k] = c.superclass;
                 cflags[k] = flags[i];
+                k++;
             }
         }
+        nclasses = k;
         int culprit = -1;
         int rc = ocerz_objc_class_order(classes, supers, nclasses, order, &culprit);
         if (rc == OCERZ_OBJC_CYCLE)
@@ -1780,7 +1787,7 @@ int ocerz_objcbridge_define_images(const uint8_t *const *mhs, const int64_t *sli
     }
 
     for (int i = 0; i < n; i++) {
-        if (!take[i])
+        if (!take[i] || oc_map_find(&g_oc_swift_only, (uint64_t)(uintptr_t)mhs[i]))
             continue;
         for (uint64_t off = 0; off + 8 <= im[i].catlist.size; off += 8, defined++)
             oc_define_category(oc_word(im[i].catlist.addr + off), flags[i]);
@@ -1789,7 +1796,7 @@ int ocerz_objcbridge_define_images(const uint8_t *const *mhs, const int64_t *sli
     }
 
     for (int i = 0; i < n; i++) {
-        if (!take[i])
+        if (!take[i] || oc_map_find(&g_oc_swift_only, (uint64_t)(uintptr_t)mhs[i]))
             continue;
         g_oc_defining = (uint64_t)(uintptr_t)mhs[i];
         for (uint64_t off = 0; off + 8 <= im[i].nlclslist.size; off += 8)
@@ -1803,6 +1810,13 @@ int ocerz_objcbridge_define_images(const uint8_t *const *mhs, const int64_t *sli
     free(flags);
     free(take);
     return defined;
+}
+
+void ocerz_objcbridge_swift_only(const uint8_t *mh)
+{
+    pthread_mutex_lock(&g_oc_lock);
+    oc_map_put(&g_oc_swift_only, (uint64_t)(uintptr_t)mh, 1);
+    pthread_mutex_unlock(&g_oc_lock);
 }
 
 int ocerz_objcbridge_define_image(const uint8_t *mh, int64_t slide)

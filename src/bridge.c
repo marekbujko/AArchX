@@ -3414,6 +3414,14 @@ static int br_objc_add_load_image_func2(struct OcerzVM *vm, OcerzCPU *cpu)
     return br_answer(vm, cpu, 0);
 }
 
+/* _get_cpu_capabilities, which libsystem_platform's x86_64 code answers from the 32-bit capability word of the
+   commpage at +0x20: the commpage ocerz gives the guest (mem.c), whose bits describe the x86 processor ocerz
+   translates for, not the host's.  libcorecrypto picks its AES and SHA routines by it (src/cacheguest.c). */
+static int br_cpu_capabilities(struct OcerzVM *vm, OcerzCPU *cpu)
+{
+    return br_answer(vm, cpu, ocerz_ld(OCERZ_COMMPAGE_LO + 0x20, 4));
+}
+
 /* _dyld_get_shared_cache_range(&length): native mode gives the guest no shared cache of its own, so the answer is
    none, an empty range at 0; the images of the x86_64 cache it may run as guest libraries (src/cacheguest.c) are
    ordinary images to it, whose sections its Swift runtime reads like any other's */
@@ -3799,6 +3807,7 @@ static const BrHandler g_br_handlers[] = {
     { "objc_addLoadImageFunc2",     br_objc_add_load_image_func2 },
     { "dyld_lookup_section_info",   br_dyld_lookup_section_info },
     { "dyld_shared_cache_range",    br_dyld_shared_cache_range },
+    { "cpu_capabilities",           br_cpu_capabilities },
     { "objc_setHook_getClass",      ocerz_objc_setHook_getClass },
     { "objc_setHook_getImageName",  ocerz_objc_setHook_getImageName },
     { "objc_setHook_lazyClassNamer", ocerz_objc_setHook_lazyClassNamer },

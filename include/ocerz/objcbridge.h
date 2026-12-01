@@ -293,6 +293,9 @@ typedef struct OcerzObjcAttribute {
 int ocerz_objcbridge_fix_selrefs(const uint8_t *mh, int64_t slide);
 void ocerz_objcbridge_install_uncaught(void);
 int ocerz_objcbridge_define_image(const uint8_t *mh, int64_t slide);
+/* the image at mh is the Swift half of a library the host answers (src/cacheguest.c): when it is defined, only
+   its Swift classes are, and none of its categories or +load methods */
+void ocerz_objcbridge_swift_only(const uint8_t *mh);
 int ocerz_objcbridge_define_images(const uint8_t *const *mhs, const int64_t *slides, int n);
 int ocerz_objcbridge_run_loads(struct OcerzVM *vm, uint64_t stack_top);
 int ocerz_objcbridge_run_image_loads(struct OcerzVM *vm, const uint8_t *mh, uint64_t stack_top);

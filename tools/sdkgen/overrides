@@ -1029,6 +1029,9 @@ fn _os_variant_copy_description os_variant_copy_description p(p)
 fn _os_unfair_recursive_lock_trylock os_unfair_recursive_lock_trylock B(p)
 fn __os_feature_enabled_impl _os_feature_enabled_impl B(pp)
 fn __os_feature_enabled_simple_impl _os_feature_enabled_simple_impl B(ppB)
+# _get_cpu_capabilities answers the guest commpage's capability word, the x86
+# processor ocerz translates for (libcorecrypto chooses its routines by it).
+special __get_cpu_capabilities cpu_capabilities
 fn __dispatch_is_multithreaded _dispatch_is_multithreaded B()
 fn __dispatch_is_fork_of_multithreaded_parent _dispatch_is_fork_of_multithreaded_parent B()
 fn _dispatch_source_cancel_and_wait dispatch_source_cancel_and_wait v(p)
