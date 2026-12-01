@@ -108,6 +108,9 @@ int ocerz_jit_pc_in_arena(const struct OcerzVM *vm, const void *host_pc);
 const void *ocerz_jit_arm_site(const struct OcerzVM *vm, const void *host_pc);
 /* the second tier (src/jit.c, "two tiers"): whether it is on, and the host pcs n busy guest threads were sampled at */
 int ocerz_jit_tier_on(void);
+/* a fork's child has no sampler until it has translated some blocks of its own (src/vm.c) */
+extern int ocerz_tier_forked;
+void ocerz_vm_tier_forked(struct OcerzVM *vm);
 int ocerz_jit_tier_feed(struct OcerzVM *vm, const void *const *pcs, int n);
 void ocerz_jit_tier_stats(uint64_t out[15]);
 int ocerz_jit_note_lowspec_fault(struct OcerzVM *vm, const void *host_pc, uint64_t fault_rip, uint64_t host_addr,

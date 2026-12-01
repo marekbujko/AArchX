@@ -31971,6 +31971,8 @@ static void fn_fill(OcerzJit *jit, const JitBlock *first)
  *
  * Measured in that game, between two rests of four minutes in one run: 220
  * frames a second to 239, and 14.5% fewer cycles a frame on its main thread.
+ * It is on by default since then (OCERZ_TIER=0 turns it off, and so does
+ * OCERZ_SPLIT without OCERZ_TIER, which asks for the first tier's own split).
  * OCERZ_TIER=1 turns it on; it is off by default while a block that ends in a
  * call returns to a jump before the code after it (fib is 4% slower).
  * OCERZ_TIER=2 also lays a block out again the second time the dispatcher
@@ -31985,10 +31987,12 @@ static void fn_fill(OcerzJit *jit, const JitBlock *first)
 #define TIER_WAITS 3
 static int tier_edge_calls(const JitBlock *b, int e);
 static uint64_t g_tier_fed, g_tier_cold, g_tier_groups, g_tier_blocks, g_tier_waited, g_tier_busy;
+/* On unless OCERZ_TIER=0.  OCERZ_SPLIT alone asks for the first tier's own split, which the second replaces, so it
+   also turns this off unless OCERZ_TIER says otherwise. */
 int ocerz_jit_tier_on(void)
 {
     static int on = -1;
-    if (on < 0) { const char *e = getenv("OCERZ_TIER"); on = e && atoi(e) >= 1; }
+    if (on < 0) { const char *e = getenv("OCERZ_TIER"); on = e ? atoi(e) >= 1 : getenv("OCERZ_SPLIT") == NULL; }
     return on;
 }
 /* OCERZ_TIER=2, for tests: every block is also laid out again the second time the dispatcher enters it, whatever a
@@ -32459,6 +32463,8 @@ int ocerz_jit_step(struct OcerzVM *vm, OcerzCPU *cpu)
             g_xlat_ftop = cpu->ftop & 7;
             g_xlat_cpu = cpu;
             b = translate(jit, cpu->rip, cpu->mode32);
+            if (__builtin_expect(ocerz_tier_forked, 0))
+                ocerz_vm_tier_forked(vm);
             g_xlat_ftop = -1;
             g_xlat_cpu = NULL;
             if (b && !cpu->mode32)

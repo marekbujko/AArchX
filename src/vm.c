@@ -816,14 +816,31 @@ static void guestprof_start(OcerzVM *vm)
  * busy is asked of the kernel once in TIER_SCAN rounds (thread_info for every
  * thread costs more than the samples), and only a thread that used a
  * fiftieth of a core since then is stopped for the few microseconds a
- * thread_get_state takes.  It goes four times slower once most of what it
- * sees is in the second tier already, and back when a tenth is not.  It keeps
- * the cpu registry locked while it samples, as the guest profile does, so a
- * fork (ocerz_vm_atfork_prepare takes that lock) never finds a thread stopped.
+ * thread_get_state takes.  A sample is not free: the kernel takes the thread
+ * off its core to read it, which costs that thread about 100 microseconds, 5%
+ * of a kernel that ran half a second with a sample every 2 ms.  So the pace
+ * follows what the samples find, TIER_WINDOW of them at a time: an eighth or
+ * more in first-tier code that can be laid out, every TIER_USEC; some, eight
+ * times slower; none, thirty-two times, which is fifteen samples a second.
+ * A thread found outside translated
+ * code eight times running, a renderer in the host's own libraries, is looked
+ * at one round in sixteen.  And while no thread is busy at all it only asks
+ * the kernel again, after 20 ms and then less and less often down to four
+ * times a second, so that an idle process is not woken five hundred times a
+ * second for nothing: it is on in every process (OCERZ_TIER=0 turns it off).
+ * It keeps the cpu registry locked while it samples, as the guest profile
+ * does, so a fork (ocerz_vm_atfork_prepare takes that lock) never finds a
+ * thread stopped.  The child of a fork has no sampler; it gets one once it
+ * has translated TIER_FORK_BLOCKS blocks of its own (ocerz_vm_tier_forked),
+ * which a child that only goes on to exec does not.
  */
 #define TIER_USEC 2000
 #define TIER_SCAN 64
 #define TIER_PCS 8
+#define TIER_WINDOW 16
+#define TIER_IDLE_USEC 20000
+#define TIER_IDLE_MAX_USEC 250000
+#define TIER_FORK_BLOCKS 32
 static void *tier_sampler_main(void *arg)
 {
     OcerzVM *vm = (OcerzVM *)arg;
@@ -838,9 +855,10 @@ static void *tier_sampler_main(void *arg)
         base = 200;
     /* a thread can have several cpus registered (a callback runs on one of its own): each thread is looked at once
        a round, or the second look finds no time used since the first and calls it idle */
-    static struct { mach_port_t port; uint64_t cpu_us; unsigned round; uint8_t busy; } seen[256];
+    static struct { mach_port_t port; uint64_t cpu_us; unsigned round; uint8_t busy, out; } seen[256];
+    memset(seen, 0, sizeof seen);           /* a fork's child starts it again: the parent's threads are not its own */
     uint64_t seed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) | 1, scan_at = 0;
-    unsigned round = 0, slow = 1;
+    unsigned round = 0, slow = 1, idle_streak = 0;
     uint64_t fed = 0, cold = 0;
     const char *dv = getenv("OCERZ_TIER_DELAY"), *lv = getenv("OCERZ_TIER_LOG");
     int log = lv ? atoi(lv) : 0;
@@ -876,12 +894,19 @@ static void *tier_sampler_main(void *arg)
         seed ^= seed << 13;
         seed ^= seed >> 7;
         seed ^= seed << 17;
+        if (ocerz_engine_run || m32_active || !vm->jit_enabled)
+            return NULL;                    /* another engine, an i386 program, the interpreter: nothing to lay out */
         useconds_t us = base * slow;
+        if (idle_streak) {
+            us = TIER_IDLE_USEC << (idle_streak - 1 < 4 ? idle_streak - 1 : 4);
+            if (us > TIER_IDLE_MAX_USEC)
+                us = TIER_IDLE_MAX_USEC;
+        }
         usleep(us / 2 + (useconds_t)(seed % us));
         rounds++;
         const void *pcs[TIER_PCS];
-        int npc = 0;
-        int scan = (++round % TIER_SCAN) == 1;
+        int npc = 0, nbusy = 0;
+        int scan = (++round % TIER_SCAN) == 1 || idle_streak;
         uint64_t now = scan ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
         pthread_mutex_lock(&g_cpus_lock);
         for (int i = 0; i < g_cpus_n && npc < TIER_PCS; i++) {
@@ -898,6 +923,7 @@ static void *tier_sampler_main(void *arg)
                 seen[slot].port = port;
                 seen[slot].cpu_us = 0;
                 seen[slot].busy = 1;
+                seen[slot].out = 0;
                 seen[slot].round = 0;
             }
             if (seen[slot].round == round)
@@ -920,21 +946,29 @@ static void *tier_sampler_main(void *arg)
                 idle++;
                 continue;
             }
-            if (thread_suspend(port) != KERN_SUCCESS)
+            nbusy++;
+            if (seen[slot].out >= 8 && ((round ^ slot) & 15))
                 continue;
+            /* the kernel stops the thread itself to read it and lets it go: no suspend and resume around it */
             arm_thread_state64_t st;
             mach_msg_type_number_t sc = ARM_THREAD_STATE64_COUNT;
-            kern_return_t kr = thread_get_state(port, ARM_THREAD_STATE64, (thread_state_t)&st, &sc);
-            thread_resume(port);
-            if (kr != KERN_SUCCESS)
+            if (thread_get_state(port, ARM_THREAD_STATE64, (thread_state_t)&st, &sc) != KERN_SUCCESS)
                 continue;
             const void *pc = (const void *)(uintptr_t)arm_thread_state64_get_pc(st);
-            if (ocerz_jit_pc_in_arena(vm, pc))
+            if (ocerz_jit_pc_in_arena(vm, pc)) {
                 pcs[npc++] = pc;
-            else
+                seen[slot].out = 0;
+            } else {
                 outside++;
+                if (seen[slot].out < 255)
+                    seen[slot].out++;
+            }
         }
         pthread_mutex_unlock(&g_cpus_lock);
+        if (nbusy)
+            idle_streak = 0;
+        else if (idle_streak < 255)
+            idle_streak++;
         if (scan)
             scan_at = now;
         if (!npc)
@@ -943,11 +977,8 @@ static void *tier_sampler_main(void *arg)
             fed += (uint64_t)npc;
             cold += (uint64_t)ocerz_jit_tier_feed(vm, pcs, npc);
         }
-        if (fed >= 256) {
-            if (cold * 50 < fed)
-                slow = 4;
-            else if (cold * 10 >= fed)
-                slow = 1;
+        if (fed >= TIER_WINDOW) {
+            slow = cold * 8 >= fed ? 1 : cold ? 8 : 32;
             fed = cold = 0;
         }
     }
@@ -971,15 +1002,21 @@ void ocerz_tier_final(void)
             (unsigned long long)s[12], (unsigned long long)s[13], (unsigned long long)s[14]);
 }
 
+static int g_tier_started;
+int ocerz_tier_forked;      /* set in a fork's child, which has no sampler: ocerz_vm_tier_forked counts its translations */
 static void tier_start(OcerzVM *vm)
 {
-    static int started;
-    if (started || !vm || !ocerz_jit_tier_on())
+    if (g_tier_started || ocerz_tier_forked || !vm || !vm->jit_enabled || ocerz_engine_run || m32_active ||
+        !ocerz_jit_tier_on())
         return;
-    started = 1;
+    g_tier_started = 1;
     if (getenv("OCERZ_TIER_LOG")) {
+        static int at_exit;
         g_tier_log = 1;
-        atexit(ocerz_tier_final);
+        if (!at_exit)
+            atexit(ocerz_tier_final);
+        at_exit = 1;
+        fprintf(stderr, "ocerz: TIER[%d] sampler started\n", (int)getpid());
     }
     pthread_t t;
     pthread_attr_t at;
@@ -987,6 +1024,19 @@ static void tier_start(OcerzVM *vm)
     pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
     pthread_create(&t, &at, tier_sampler_main, vm);
     pthread_attr_destroy(&at);
+}
+
+/* The dispatcher calls this for every block a fork's child translates (src/jit.c, ocerz_jit_step): the child is given
+   a sampler of its own once it has translated TIER_FORK_BLOCKS of them, so not when all it does is exec. */
+void ocerz_vm_tier_forked(OcerzVM *vm)
+{
+    static int n;
+    if (++n < TIER_FORK_BLOCKS)
+        return;
+    n = 0;
+    ocerz_tier_forked = 0;
+    g_tier_started = 0;
+    tier_start(vm);
 }
 
 static void ocerz_cpu_unregister(OcerzCPU *cpu)
@@ -1459,6 +1509,9 @@ void ocerz_vm_atfork_parent(void)
 void ocerz_vm_atfork_child(void)
 {
     OcerzCPU *survivor = g_fork_surviving_cpu;
+
+    if (g_tier_started)
+        ocerz_tier_forked = 1;
 
     for (int i = 0; i < g_cpus_n; i++)
         g_cpus[i] = NULL;
