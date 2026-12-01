@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>Run Intel macOS programs on Apple silicon, with a translator written from scratch.</b><br>
-  <sub>No Rosetta translation at runtime.</sub><br>
+  <sub>An open source Rosetta 2 alternative. No Rosetta translation at runtime.</sub><br>
   <sub>Previously called Ocerz. The binary, the source tree and the environment variables still carry that name.</sub>
 </p>
 
