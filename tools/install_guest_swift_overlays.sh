@@ -4,16 +4,17 @@
 # Xcode carries them under the Swift 5 compatibility directory as standalone
 # Mach-O files; their @rpath install names are rewritten to /usr/lib/swift so
 # native_guest_path can supply them in place of the shared-cache images.
-# libswiftDispatch is the first overlay with a working guest closure here: its
-# Swift dependencies are libswiftCore (from tools/install_guest_swift.sh) and
-# the Darwin/ObjectiveC overlays copied below.
+# The Foundation closure is libswiftFoundation with its CoreFoundation,
+# CoreGraphics and IOKit overlays; Dispatch, Darwin and ObjectiveC complete
+# both it and libswiftDispatch's own closure. libswiftCore comes from
+# tools/install_guest_swift.sh.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 repo=$PWD
 developer_dir=${DEVELOPER_DIR:-$(xcode-select -p)}
 overlays="$developer_dir/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.0/macosx"
 dest=${1:-"$repo/runtime/guest"}
-libs="libswiftDispatch libswiftDarwin libswiftObjectiveC"
+libs="libswiftFoundation libswiftCoreFoundation libswiftCoreGraphics libswiftIOKit libswiftDispatch libswiftDarwin libswiftObjectiveC"
 mkdir -p "$dest/usr/lib/swift"
 dest=$(cd "$dest" && pwd -P)
 for lib in $libs; do
@@ -39,5 +40,7 @@ for lib in $libs; do
             install_name_tool -change "$dep" "/usr/lib/swift/$(basename "$dep")" "$f"
         done
 done
-file "$dest/usr/lib/swift/"libswiftDispatch.dylib "$dest/usr/lib/swift/"libswiftDarwin.dylib "$dest/usr/lib/swift/"libswiftObjectiveC.dylib
+for lib in $libs; do
+    file "$dest/usr/lib/swift/$lib.dylib"
+done
 echo "Swift overlay dylibs installed at $dest"
