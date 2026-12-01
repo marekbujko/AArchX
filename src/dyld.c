@@ -4962,7 +4962,8 @@ static void cacheguest_report_left(void *vctx, uint64_t location, uint64_t targe
  * subcaches' coalesced GOTs, of a library native mode answers at the native
  * answer, by name, through the cache's patch table.  A use whose name the
  * answering library does not export stays pointing at the cache's copy, which
- * is not mapped, so calling it faults at an address cacheguest can name; the
+ * is not mapped, so calling it faults (ocerz_cacheguest_describe names such an
+ * address); the
  * coalesced GOT is shared by every image of a subcache, so most of its slots
  * belong to images that are not loaded and their misses are only counted.
  * libcorecrypto is loaded first if any cache image is (src/cacheguest.c says
@@ -5027,6 +5028,17 @@ static DynImage *load_disk_dylib(OcerzCache *cache, const char *install_name, Dy
        x86_64 code must not run beside the native libSystem. */
     if (!cache_want && loader && loader->cache_image && strncmp(install_name, "/usr/lib/system/", 16) == 0)
         return load_disk_dylib(cache, "/usr/lib/libSystem.B.dylib", loader, rpaths);
+    /* A Swift half brings only the libraries it links whose API is Swift alone (ocerz_cacheguest_swift_only).
+       Its other dependencies are the Objective-C and C half's, which the host's own copy of the library already
+       has loaded natively; taken from the cache they dragged in whole subsystems, CoreGraphics' half 270 images
+       with SkyLight among them.  A use of one stays pointing at the cache's copy, which is not mapped, so it
+       faults instead of running x86 code beside the host's. */
+    if (cache_want == 1 && loader && loader->cache_half &&
+        !ocerz_cacheguest_swift_only(ocerz_cacheguest_find(install_name))) {
+        OCERZ_LOG("dynamic: %s, which the Swift half %s links, is not taken from the x86_64 cache\n", install_name,
+                  loader->install_name);
+        return NULL;
+    }
     char guest_path[1024];
     int guest_override = cache_want == 2 ? 0 : native_guest_path(install_name, guest_path, sizeof guest_path);
     if (cache_want && !guest_override)
@@ -7402,6 +7414,7 @@ static uint64_t ndl_dlopen_locked(struct OcerzVM *vm, const char *path, int mode
         ndl_rollback(before);
         return 0;
     }
+    cacheguest_bind_all(g_run_cache, top);
 
     int after = g_dimgs_n;
     if (mode & NDL_RTLD_LOCAL)

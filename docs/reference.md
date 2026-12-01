@@ -43,6 +43,9 @@ where they are read.
 | `OCERZ_NOJIT=1` | interpret the whole process tree |
 | `OCERZ_NOJIT_EXE=<text>` | interpret only the processes whose command line matches |
 | `OCERZ_APIDB=<dir>` | in native mode, read the API databases from this directory instead of `runtime/apis` beside the binary |
+| `OCERZ_NATIVE_CACHE_SWIFT=1` | in native mode, take Swift libraries (the Swift runtime and overlays, Swift-only frameworks such as CryptoKit and Combine, and the Swift half of a framework such as Foundation) from this Mac's x86_64 shared cache and run them as guest code; off by default ([native mode](native-mode.md#swift-frameworks-from-the-x86_64-cache)) |
+| `OCERZ_NATIVE_CACHE_SKIP=<a:b>` | with `OCERZ_NATIVE_CACHE_SWIFT=1`, never take an image of the cache whose path contains one of these colon-separated fragments |
+| `OCERZ_CACHEGUEST_LOG=1\|2` | with `OCERZ_NATIVE_CACHE_SWIFT=1`, report each binding pass over the cache's images; 2 also lists every pointer into a native library the passes left alone |
 
 ### Process trees
 

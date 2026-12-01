@@ -56,7 +56,9 @@
  * copied.  A page is mapped once whichever image asked first, because
  * neighbouring images share pages.  With an image come its subcache's coalesced
  * GOT, found as the span the patch table's GOT locations cover there, and
- * libobjc's __OBJC_RO.  Addresses this file hands out are slid; the image's own
+ * libobjc's __OBJC_RO and __OBJC_RW, the pooled strings and the canonical
+ * protocols every image's protocol references were pointed at when the cache
+ * was built.  Addresses this file hands out are slid; the image's own
  * load commands keep the cache's, and the loader records the slide as the
  * image's, as dyld does for a slid cache.
  *
@@ -73,7 +75,7 @@
  * byte data locations relative to the client's header and sixteen-byte GOT
  * locations relative to the cache.  A pointer into a native library that is
  * not an export, such as a string in libobjc's __OBJC_RO, is not in the table
- * and keeps pointing at the cache's copy, which is why that segment is mapped.
+ * and keeps pointing at the cache's copy, which is why those segments are mapped.
  *
  * ---- which libraries ----
  * ocerz_cacheguest_wants says which libraries come from the cache.  Those under
@@ -494,33 +496,11 @@ static int cg_choose_slide(void)
     return 0;
 }
 
-#include <signal.h>
-#include <execinfo.h>
-static void cg_debug_fault(int sig, siginfo_t *si, void *ctx)
-{
-    (void)ctx;
-    char what[512];
-    fprintf(stderr, "ocerz: cacheguest-debug: signal %d at %p (%s)\n", sig, si->si_addr,
-            ocerz_cacheguest_describe((uint64_t)(uintptr_t)si->si_addr, what, sizeof what));
-    void *bt[32];
-    int n = backtrace(bt, 32);
-    backtrace_symbols_fd(bt, n, 2);
-    _exit(120);
-}
-
 int ocerz_cacheguest_enabled(void)
 {
     static int on = -1;
     if (on >= 0)
         return on;
-    if (getenv("OCERZ_CACHEGUEST_DEBUGFAULT")) {
-        struct sigaction sa;
-        memset(&sa, 0, sizeof sa);
-        sa.sa_sigaction = cg_debug_fault;
-        sa.sa_flags = SA_SIGINFO;
-        sigaction(SIGBUS, &sa, NULL);
-        sigaction(SIGSEGV, &sa, NULL);
-    }
     if (ocerz_mode != OCERZ_MODE_NATIVE || !getenv("OCERZ_NATIVE_CACHE_SWIFT") ||
         strcmp(getenv("OCERZ_NATIVE_CACHE_SWIFT"), "1") != 0) {
         on = 0;
@@ -1318,6 +1298,72 @@ int ocerz_cacheguest_exports_swift(int image)
     free(slice);
     answer = found;
     }
+    if (known)
+        known[image] = (uint8_t)(answer + 1);
+    return answer;
+}
+
+/* the names of an export trie, counted as Swift (_$s) or not */
+static void cg_trie_count(const uint8_t *start, const uint8_t *end, uint64_t off, char *name, size_t len, int depth,
+                          unsigned *swift, unsigned *other)
+{
+    if (depth > 256 || off >= (uint64_t)(end - start))
+        return;
+    const uint8_t *p = start + off;
+    uint64_t term = cg_uleb(&p, end);
+    if (term > (uint64_t)(end - p))
+        return;
+    if (term) {
+        name[len] = '\0';
+        if (strncmp(name, "_$s", 3) == 0)
+            (*swift)++;
+        else
+            (*other)++;
+    }
+    p += term;
+    if (p >= end)
+        return;
+    uint8_t children = *p++;
+    for (uint8_t i = 0; i < children && p < end; i++) {
+        size_t elen = strnlen((const char *)p, (size_t)(end - p));
+        if (len + elen >= 1024)
+            return;
+        memcpy(name + len, p, elen);
+        p += elen + 1;
+        uint64_t child = cg_uleb(&p, end);
+        cg_trie_count(start, end, child, name, len + elen, depth + 1, swift, other);
+    }
+}
+
+/* whether an image's API is Swift and nothing else: it exports Swift names and fewer than 50 others, as the
+   Swift overlays and Combine, CollectionsInternal or RuntimeInternal do, and SkyLight, with 2426 C names
+   beside its 488 Swift ones, does not */
+int ocerz_cacheguest_swift_only(int image)
+{
+    static uint8_t *known;
+    if (g_cg.state <= 0 || image < 0 || (uint32_t)image >= g_cg.nimages)
+        return 0;
+    if (!known)
+        known = calloc(g_cg.nimages, 1);
+    if (known && known[image])
+        return known[image] - 1;
+    size_t len = 0;
+    uint8_t *slice = ocerz_cacheguest_slice(image, &len);
+    unsigned swift = 0, other = 0;
+    if (slice) {
+        uint32_t ncmds = cg_rd32(slice + 16), toff = 0, tsize = 0;
+        const uint8_t *lc = slice + 32;
+        for (uint32_t i = 0; i < ncmds; i++, lc += cg_rd32(lc + 4))
+            if (cg_rd32(lc) == LC_DYLD_EXPORTS_TRIE) {
+                toff = cg_rd32(lc + 8);
+                tsize = cg_rd32(lc + 12);
+            }
+        char name[1024];
+        if (tsize && (size_t)toff + tsize <= len)
+            cg_trie_count(slice + toff, slice + toff + tsize, 0, name, 0, 0, &swift, &other);
+        free(slice);
+    }
+    int answer = swift > 0 && other < 50;
     if (known)
         known[image] = (uint8_t)(answer + 1);
     return answer;

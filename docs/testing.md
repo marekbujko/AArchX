@@ -82,7 +82,11 @@ native Foundation must take for the `NSString`, `NSArray`, `NSSet` and
 run twenty times because the failure it pins came at random. They need the
 guest Swift and C++ runtimes (`make guest-swift`, `make guest-cxx`), and the
 overlay suite also needs `make guest-swift-overlays`; each skips without its
-guest libraries.
+guest libraries. A third, `tests/run_native_cache_swift_tests.sh`, runs a
+CryptoKit program and the language fixtures with `OCERZ_NATIVE_CACHE_SWIFT=1`
+and no guest root, so that Apple's Swift runtime, Foundation's Swift half and
+CryptoKit come from this Mac's x86_64 shared cache, and checks that the program
+is refused as before without the variable; it skips on a Mac without that cache.
 
 **The app's CrossOver scripts.** AArchX.app writes shell scripts for a switched
 CrossOver bottle: two in front of CrossOver's `wineloader` and `wineserver`, and

@@ -170,6 +170,7 @@ check: ocerz apis unit guest
 	bash tests/run_native_format_tests.sh
 	bash tests/run_native_swift_tests.sh
 	bash tests/run_native_swift_overlay_tests.sh
+	bash tests/run_native_cache_swift_tests.sh
 	bash tests/run_app_tests.sh
 
 guest-cxx:
@@ -196,6 +197,9 @@ native-swift: ocerz
 native-swift-overlays: ocerz apis
 	bash tests/run_native_swift_overlay_tests.sh
 
+native-cache-swift: ocerz apis
+	bash tests/run_native_cache_swift_tests.sh
+
 # AArchX.app's CrossOver scripts, run against a CrossOver and a home made for the test.
 app-tests:
 	bash tests/run_app_tests.sh
@@ -214,4 +218,4 @@ clean:
 
 -include $(DEPS)
 
-.PHONY: unit guest check apis apis32 steam32 app check-m32 clean i386diff diff32 guest-cxx guest-swift guest-swift-overlays native-cxx native-frameworks native-formats native-swift native-swift-overlays
+.PHONY: unit guest check apis apis32 steam32 app check-m32 clean i386diff diff32 guest-cxx guest-swift guest-swift-overlays native-cxx native-frameworks native-formats native-swift native-swift-overlays native-cache-swift
