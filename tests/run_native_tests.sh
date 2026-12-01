@@ -16050,13 +16050,54 @@ EOC
     record "$name" "$reason" "pcap_lib_version and pcap_dump_fopen agree with the arm64 builds"
 }
 
+# Compiles one fixture in $1 (file $2, C or Objective-C by its suffix, with Foundation linked) for x86_64 and arm64,
+# runs the arm64 build as the oracle and the x86_64 build under -native with the JIT and the interpreter, and prints
+# why they disagree, or nothing.  A fixture that does not compile, or an oracle that fails, is reported with exit 1
+# so the caller records it as the case's whole result.
+native_arm64_oracle() {
+    local d="$1" src="$2" base rc mode reason="" flags=(-O1 -fno-stack-protector -Wno-deprecated-declarations)
+    base="${src%.*}"
+    case "$src" in *.m) flags+=(-fobjc-arc -framework Foundation) ;; esac
+    if ! clang -arch x86_64 "${flags[@]}" -o "$d/$base" "$d/$src" >"$d/cc.log" 2>&1; then
+        echo "the x86_64 fixture did not compile: $(grep -m1 error "$d/cc.log" | cut -c1-160)"
+        return 1
+    fi
+    if ! clang -arch arm64 "${flags[@]}" -o "$d/$base.arm64" "$d/$src" >"$d/cc.arm64.log" 2>&1; then
+        echo "the arm64 build did not compile, which leaves the case without its oracle: $(grep -m1 error "$d/cc.arm64.log" | cut -c1-160)"
+        return 1
+    fi
+    run_bounded "$d/arm64.out" "$d/arm64.err" "$d/$base.arm64"
+    rc=$?
+    if [ "$rc" != 0 ] || [ ! -s "$d/arm64.out" ]; then
+        echo "the arm64 oracle exited $rc with '$(head -1 "$d/arm64.out")'"
+        return 1
+    fi
+    for mode in jit nojit; do
+        if [ "$mode" = jit ]; then
+            run_bounded "$d/$mode.out" "$d/$mode.err" env OCERZ_NO_CACHE_HOLDER=1 "$OCERZ" -v -native "$d/$base"
+        else
+            run_bounded "$d/$mode.out" "$d/$mode.err" env OCERZ_NO_CACHE_HOLDER=1 "$OCERZ" -v -native -no-jit "$d/$base"
+        fi
+        rc=$?
+        if [ -z "$reason" ]; then
+            reason="$(native_run_reason "$rc" "$d/$mode.out" "$d/$mode.err")"
+            if [ -n "$reason" ]; then
+                reason="$mode: $reason"
+            elif ! cmp -s "$d/$mode.out" "$d/arm64.out"; then
+                reason="$mode does not agree byte for byte with the arm64 build: $(diff "$d/arm64.out" "$d/$mode.out" | head -3 | tr '\n' ' ')"
+            fi
+        fi
+    done
+    echo "$reason"
+}
+
 # asl_log and asl_vlog are format veneers like syslog's.  The Swift runtime writes a fatal error to stderr and then
 # hands it to asl_log, so a Swift program that failed a cast stopped at the asl_log stub, exit 72, instead of with
 # its own message.  The fixture sends its messages to its own stdout through an ASL output file that prints the
 # message text alone, with a format whose arguments run past the integer and floating-point registers onto the
 # stack, and through asl_vlog with a va_list; the arm64 build is the oracle.
 case_native_asl_log() {
-    local name=native_asl_log reason="" d="$TMP/native_asl_log" rc mode
+    local name=native_asl_log reason="" d="$TMP/native_asl_log"
     rm -rf "$d"; mkdir -p "$d"
     if [ "$X86_CLANG" -ne 1 ]; then
         echo "SKIP $name (no x86_64 clang toolchain)"
@@ -16092,37 +16133,97 @@ int main(void)
     return 0;
 }
 EOC
-    if ! clang -arch x86_64 -O1 -fno-stack-protector -Wno-deprecated-declarations -o "$d/asl" "$d/asl.c" >"$d/cc.log" 2>&1; then
-        record "$name" "the x86_64 fixture did not compile: $(grep -m1 error "$d/cc.log" | cut -c1-160)"
-        return
-    fi
-    if ! clang -arch arm64 -O1 -fno-stack-protector -Wno-deprecated-declarations -o "$d/asl.arm64" "$d/asl.c" >"$d/cc.arm64.log" 2>&1; then
-        record "$name" "the arm64 build did not compile, which leaves the case without its oracle: $(grep -m1 error "$d/cc.arm64.log" | cut -c1-160)"
-        return
-    fi
-    run_bounded "$d/arm64.out" "$d/arm64.err" "$d/asl.arm64"
-    rc=$?
-    if [ "$rc" != 0 ] || [ ! -s "$d/arm64.out" ]; then
-        record "$name" "the arm64 oracle exited $rc with '$(head -1 "$d/arm64.out")'"
-        return
-    fi
-    for mode in jit nojit; do
-        if [ "$mode" = jit ]; then
-            run_bounded "$d/$mode.out" "$d/$mode.err" env OCERZ_NO_CACHE_HOLDER=1 "$OCERZ" -v -native "$d/asl"
-        else
-            run_bounded "$d/$mode.out" "$d/$mode.err" env OCERZ_NO_CACHE_HOLDER=1 "$OCERZ" -v -native -no-jit "$d/asl"
-        fi
-        rc=$?
-        if [ -z "$reason" ]; then
-            reason="$(native_run_reason "$rc" "$d/$mode.out" "$d/$mode.err")"
-            if [ -n "$reason" ]; then
-                reason="$mode: $reason"
-            elif ! cmp -s "$d/$mode.out" "$d/arm64.out"; then
-                reason="$mode does not agree byte for byte with the arm64 build: $(diff "$d/arm64.out" "$d/$mode.out" | head -3 | tr '\n' ' ')"
-            fi
-        fi
-    done
+    reason="$(native_arm64_oracle "$d" asl.c)" || { record "$name" "$reason"; return; }
     record "$name" "$reason" "asl_log and asl_vlog format past the registers as the arm64 build does"
+}
+
+# A kill of the process's own pid whose signal is ignored is what a dispatch signal source is built for: the
+# source's kqueue sees every signal sent to the process, ignored or not, and none sent to one thread.  Native mode
+# took kill to itself for raise, which sends to the calling thread, so DispatchSource.makeSignalSource never fired.
+# raise and pthread_kill stay silent natively, and the fixture checks that too.
+case_native_signal_source() {
+    local name=native_signal_source reason="" d="$TMP/native_signal_source"
+    rm -rf "$d"; mkdir -p "$d"
+    if [ "$X86_CLANG" -ne 1 ]; then
+        echo "SKIP $name (no x86_64 clang toolchain)"
+        return
+    fi
+    cat > "$d/sigsource.c" <<'EOC'
+#include <dispatch/dispatch.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+static void try_one(const char *how, int sig)
+{
+    signal(sig, SIG_IGN);
+    dispatch_queue_t queue = dispatch_queue_create("sig", NULL);
+    dispatch_source_t source = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, sig, 0, queue);
+    dispatch_semaphore_t got = dispatch_semaphore_create(0);
+    dispatch_source_set_event_handler(source, ^{ dispatch_semaphore_signal(got); });
+    dispatch_resume(source);
+    usleep(10000);
+    if (strcmp(how, "kill") == 0) kill(getpid(), sig);
+    else if (strcmp(how, "raise") == 0) raise(sig);
+    else pthread_kill(pthread_self(), sig);
+    int fired = dispatch_semaphore_wait(got, dispatch_time(DISPATCH_TIME_NOW, 2000000000LL)) == 0;
+    dispatch_source_cancel(source);
+    printf("%s ignored: %s\n", how, fired ? "fired" : "silent");
+}
+int main(void)
+{
+    try_one("kill", SIGUSR1);
+    try_one("raise", SIGUSR2);
+    try_one("pthread_kill", SIGHUP);
+    try_one("kill", SIGCHLD);
+    return 0;
+}
+EOC
+    reason="$(native_arm64_oracle "$d" sigsource.c)" || { record "$name" "$reason"; return; }
+    record "$name" "$reason" "a dispatch signal source sees an ignored kill of the process, as the arm64 build's does"
+}
+
+# NSDecimal's encoding is bitfields, {?=b8b4b1b1b18[8S]}, which an encoding cannot lay out in general, so Swift's
+# Decimal stopped at -[NSDecimalNumberPlaceholder initWithDecimal:].  Its header fixes the layout on both
+# architectures, one 32-bit word of bitfields and eight unsigned shorts, and the fixture prints that layout, makes
+# and reads NSDecimalNumber through the by-value methods both ways, and does arithmetic on the result.
+case_native_decimal() {
+    local name=native_decimal reason="" d="$TMP/native_decimal"
+    rm -rf "$d"; mkdir -p "$d"
+    if [ "$X86_CLANG" -ne 1 ]; then
+        echo "SKIP $name (no x86_64 clang toolchain)"
+        return
+    fi
+    cat > "$d/decimal.m" <<'EOC'
+#import <Foundation/Foundation.h>
+#include <stddef.h>
+int main(void)
+{
+    @autoreleasepool {
+        printf("sizeof %zu align %zu mantissa at %zu encoding %s\n", sizeof(NSDecimal), _Alignof(NSDecimal),
+               offsetof(NSDecimal, _mantissa), @encode(NSDecimal));
+        NSDecimal value = [[NSDecimalNumber decimalNumberWithString:@"-1234.5678"] decimalValue];
+        unsigned int head;
+        memcpy(&head, &value, 4);
+        printf("head %08x exponent %d length %u negative %u compact %u\n", head, value._exponent, value._length,
+               value._isNegative, value._isCompact);
+        NSDecimalNumber *made = [[NSDecimalNumber alloc] initWithDecimal:value];
+        NSDecimalNumber *also = [NSDecimalNumber decimalNumberWithDecimal:value];
+        NSDecimal other = [@3.25 decimalValue], sum;
+        NSDecimalAdd(&sum, &value, &other, NSRoundPlain);
+        NSDecimalNumber *total = [NSDecimalNumber decimalNumberWithDecimal:sum];
+        printf("%s %s %s %s\n", made.description.UTF8String, also.stringValue.UTF8String,
+               total.description.UTF8String, NSDecimalString(&sum, nil).UTF8String);
+        printf("compare %ld double %.4f\n", (long)[made compare:total], [total doubleValue]);
+        NSDecimal back = [total decimalValue];
+        printf("back %s equal %d\n", NSDecimalString(&back, nil).UTF8String, NSDecimalCompare(&back, &sum) == NSOrderedSame);
+    }
+    return 0;
+}
+EOC
+    reason="$(native_arm64_oracle "$d" decimal.m)" || { record "$name" "$reason"; return; }
+    record "$name" "$reason" "NSDecimal crosses by value both ways as the arm64 build's does"
 }
 
 # libRosetta has no .tbd and no header in the SDK, and is opened by name all the same: Apple's libd3dshared, which a
@@ -17009,6 +17110,8 @@ case_empty_mode
 case_native_static
 case_native_libpcap
 case_native_asl_log
+case_native_signal_source
+case_native_decimal
 case_native_rosetta
 case_native_low_fastcall
 case_native_leaf_low

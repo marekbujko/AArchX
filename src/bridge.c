@@ -236,8 +236,13 @@
  * shape the guest's declaration promises: -1 with errno set for the POSIX calls,
  * the errno itself for pthread_sigmask and pthread_kill, SIG_ERR for signal.
  * errno is the host's own, since ___error is bridged to the host's __error.
- * kill aimed at this process is raise, so that it runs its handler on the
- * calling thread before returning; aimed anywhere else it is the host's kill.
+ * kill aimed at this process is raise when the guest catches or blocks the
+ * signal, so that it runs its handler on the calling thread before returning;
+ * a signal the guest ignores or leaves to its default action goes to the host's
+ * kill of this process, not to the calling thread as raise sends it, because a
+ * dispatch signal source, a kqueue EVFILT_SIGNAL, sees only a signal sent to
+ * the process, and a Swift program's DispatchSource.makeSignalSource never
+ * fired.  Aimed anywhere else it is the host's kill.
  * The sigset helpers are plain crossings, since a sigset_t is the same 32 bits on
  * both sides.
  *
@@ -1517,7 +1522,7 @@ static int br_kill(struct OcerzVM *vm, OcerzCPU *cpu)
     if (pid == getpid() && sig != 0) {
         if (ocerz_guest_post_to_waiter(sig))
             return br_posix(vm, cpu, 0);
-        return br_posix(vm, cpu, ocerz_guest_raise(vm, cpu, sig));
+        return br_posix(vm, cpu, ocerz_guest_kill_self(vm, cpu, sig));
     }
     return br_posix(vm, cpu, kill(pid, sig) == 0 ? 0 : errno);
 }

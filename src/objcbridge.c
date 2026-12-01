@@ -86,6 +86,15 @@
  * a structure of more than sixteen members, stop the send with the class, the
  * selector, the encoding and the reason, and OCERZ_BRIDGE_UNIMPL_EXIT.
  *
+ * A bitfield's width is all an encoding gives, not the type it is declared
+ * with, so in general its storage cannot be laid out from it.  The exception is
+ * a structure g_ob_bitfield_structs names, whose header fixes the layout on both
+ * architectures: NSDecimal, {?=b8b4b1b1b18[8S]}, is five unsigned int bitfields
+ * that fill exactly one 32-bit word followed by eight unsigned shorts, twenty
+ * bytes aligned to four on x86_64 and arm64 alike, so it becomes {uHHHHHHHH}.
+ * Swift's Decimal is NSDecimal, and its overlay makes and reads NSDecimalNumber
+ * through -initWithDecimal: and -decimalValue.
+ *
  * A block, @? as an argument or a result, becomes class k with empty braces,
  * k{}, because an encoding says nothing about a block's own arguments and the
  * block carries its signature itself; the ABI engine hands native code a
@@ -711,6 +720,28 @@ static const char *ob_int_layout(const char *p, unsigned long *size, unsigned lo
     return p;
 }
 
+static const struct {
+    const char *encoding;
+    const char *notation;
+} g_ob_bitfield_structs[] = {
+    { "{?=b8b4b1b1b18[8S]}", "{uHHHHHHHH}" },
+};
+
+static const char *ob_known_bitfield_struct(const char *p, const char **after)
+{
+    const char *end = ob_group_end(p, '{', '}');
+    if (!end)
+        return NULL;
+    for (size_t k = 0; k < sizeof g_ob_bitfield_structs / sizeof g_ob_bitfield_structs[0]; k++) {
+        size_t n = strlen(g_ob_bitfield_structs[k].encoding);
+        if ((size_t)(end - p) == n && memcmp(p, g_ob_bitfield_structs[k].encoding, n) == 0) {
+            *after = end;
+            return g_ob_bitfield_structs[k].notation;
+        }
+    }
+    return NULL;
+}
+
 static const char *ob_conv(const char *p, ObOut *o, int where, int *rc, int *special)
 {
     p = ob_quals(p);
@@ -800,6 +831,12 @@ static const char *ob_conv(const char *p, ObOut *o, int where, int *rc, int *spe
         return after + 1;
     }
     case '{': {
+        const char *known = ob_known_bitfield_struct(p, &p);
+        if (known) {
+            for (; *known; known++)
+                ob_put(o, *known);
+            return p;
+        }
         p++;
         while (*p && *p != '=' && *p != '}')
             p++;

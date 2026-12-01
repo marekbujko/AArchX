@@ -5002,6 +5002,24 @@ int ocerz_guest_raise(struct OcerzVM *vm, OcerzCPU *cpu, int sig)
     return native_kill_host(pthread_mach_thread_np(pthread_self()), sig);
 }
 
+/* kill aimed at this process: a signal the guest catches or blocks is taken as
+   raise takes it, and one that reaches the host, ignored or left to its default
+   action, is sent to the process as the guest asked rather than to the calling
+   thread, because only a process-directed signal is seen by a kqueue
+   EVFILT_SIGNAL, which is what a dispatch signal source watches */
+int ocerz_guest_kill_self(struct OcerzVM *vm, OcerzCPU *cpu, int sig)
+{
+    if (sig < 0 || sig >= DARWIN_NSIG)
+        return EINVAL;
+    if (sig == 0)
+        return 0;
+    if (sig == 6)
+        guest_abort_note(cpu);
+    if (guest_selfkill_routed() && guest_self_signal(cpu, sig, 1) != GUEST_SELFSIG_HOST)
+        return 0;
+    return kill(getpid(), sig) == 0 ? 0 : errno;
+}
+
 int ocerz_guest_pthread_kill(struct OcerzVM *vm, OcerzCPU *cpu, uint64_t thread, int sig)
 {
     if (sig < 0 || sig > DARWIN_NSIG)
