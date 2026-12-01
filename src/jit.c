@@ -5333,7 +5333,8 @@ static int emit_mem_ea(A64Buf *b, const X86Insn *insn, const X86Operand *op, int
             g_ea_lowhoisted_reg = addr_reg;
             return 1;
         }
-        a64_mov_imm64(b, addr_reg, ga);
+        /* an address in a DLL takes three instructions to build: one load from the block's literal pool */
+        emit_const_lit(b, addr_reg, ga);
         return 1;
     }
     if (insn->addrsize == 4) {
@@ -7889,6 +7890,12 @@ static int emit_lea(A64Buf *b, const X86Insn *insn)
         return 1;
     }
 
+    /* The address of a rip-relative operand is a constant: one load from the literal pool into the destination's
+       own register, where it was built in three instructions in a scratch register and moved. */
+    if (s->riprel && ds >= 0 && d->size == 8 && !host_rsp_operand && !ENV_ON("OCERZ_NO_LEA_LIT")) {
+        emit_const_lit(b, pin_hreg(ds), (uint64_t)s->disp);
+        return 1;
+    }
     if (s->riprel) {
         a64_mov_imm64(b, JT2, (uint64_t)s->disp);
     } else {
