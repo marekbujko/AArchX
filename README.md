@@ -14,7 +14,7 @@
   <img alt="license" src="https://img.shields.io/badge/license-LGPL--2.1--or--later-blue.svg">
   <img alt="platform" src="https://img.shields.io/badge/platform-macOS%20Apple%20Silicon-lightgrey.svg">
   <img alt="language" src="https://img.shields.io/badge/C-C11-orange.svg">
-  <img alt="version" src="https://img.shields.io/badge/version-1.0.6-green.svg">
+  <img alt="version" src="https://img.shields.io/badge/version-1.0.7-green.svg">
 </p>
 
 AArchX takes an x86-64 macOS program, translates its machine code to arm64 and
@@ -72,7 +72,7 @@ The app is only a wrapper around the terminal version, which works the same with
 or without it. In Terminal, open a new window, then:
 
 ```sh
-ocerz version                         # AArchX 1.0.6
+ocerz version                         # AArchX 1.0.7
 ocerz /Applications/Some.app          # a bundle runs the executable its Info.plist names
 ```
 
@@ -98,7 +98,7 @@ You need:
 
 ```sh
 make -j
-./ocerz version                       # AArchX 1.0.6
+./ocerz version                       # AArchX 1.0.7
 ./ocerz tests/guest/bin/hello         # a test program from this repository
 ./ocerz /Applications/Some.app       # a bundle runs the executable its Info.plist names
 ```
@@ -237,11 +237,11 @@ contributors.
 | x86-64 guest suite, interpreted and translated | 150 / 150 |
 | x86-64 differential, interpreter against JIT | 111 / 111 |
 | i386 differential, in each of two memory layouts | 40,044 / 40,044 |
-| dynamic-linking suite | 498 / 498 |
+| dynamic-linking suite | 554 / 554 |
 | native-mode suite | 110 / 110 |
 | 32-bit (m32) programs | 81 / 81, one more skipped without a Steam database |
 
-Counted on macOS 27 on 30 November 2026. [Testing](docs/testing.md) says what
+Counted on macOS 27 on 1 December 2026. [Testing](docs/testing.md) says what
 each gate proves and lists the component suites.
 
 ## Limitations

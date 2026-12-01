@@ -39,7 +39,7 @@ engine that moves arguments between the two calling conventions.
 
 ## Status
 
-AArchX is at version 1.0.6. It runs real applications, the
+AArchX is at version 1.0.7. It runs real applications, the
 x86-64 Steam client among them, and it passes a gate of roughly twenty thousand
 differential cases plus several hundred behavioural ones on every commit. It is
 not a supported product, it has no stability guarantees, and it should not be
