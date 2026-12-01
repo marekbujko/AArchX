@@ -43,7 +43,9 @@
 # makes the native call with them where arm64 wants them.  The group is printf,
 # fprintf, sprintf, snprintf, asprintf, dprintf, syslog, warn, warnx, the wide
 # swprintf, wprintf and fwprintf, whose format is read a wchar_t at a time, and
-# the fortified __sprintf_chk and __snprintf_chk in libSystem,
+# the fortified __sprintf_chk and __snprintf_chk in libSystem, asl_log, which
+# the Swift runtime reports its fatal errors with after writing them to stderr,
+# so that a Swift program stops with its own message rather than at a stub,
 # CFStringCreateWithFormat and
 # CFStringAppendFormat in CoreFoundation, and NSLog in Foundation, whose %@
 # conversions are object pointers like any other.  Every other variadic
@@ -589,6 +591,8 @@ special _vfwprintf vfwprintf
 special _syslog syslog
 special _syslog$DARWIN_EXTSN syslog
 special _vsyslog vsyslog
+special _asl_log asl_log
+special _asl_vlog asl_vlog
 special _warn warn
 special _warnx warnx
 special _vwarn vwarn
@@ -706,12 +710,17 @@ fn ___fpclassifyd __fpclassifyd i(d)
 # became a macro, lgamma_r and lgammaf_r are declared only under _REENTRANT,
 # and plain realpath is the entry of programs built before the $DARWIN_EXTSN
 # one; arm64 has one of each.  pthread_time_constraint_max_parallelism is in
-# no public header.
+# no public header.  os_system_version_get_current_version is in none either;
+# the Swift runtime asks it for the OS version behind every #available check,
+# Foundation's Calendar among them, and it fills three 32-bit words, major,
+# minor and patch, and answers 0 on both architectures, as the Swift project's
+# own declaration of it says and a native call shows.
 fn _isnan isnan i(d)
 fn _lgamma_r lgamma_r d(dp)
 fn _lgammaf_r lgammaf_r f(fp)
 fn _realpath realpath p(pp)
 fn _pthread_time_constraint_max_parallelism pthread_time_constraint_max_parallelism i(L)
+fn _os_system_version_get_current_version os_system_version_get_current_version i(p)
 # The names with 64 on the end are what 10.5 called the calls that take the
 # structures with 64-bit inode numbers, before 10.6 made those the plain
 # structures and spelled the calls stat$INODE64.  x86_64 libSystem still exports
@@ -1226,6 +1235,12 @@ fn _objc_opt_isKindOfClass objc_opt_isKindOfClass b(pp)
 fn _objc_opt_new objc_opt_new p(p)
 fn _objc_opt_respondsToSelector objc_opt_respondsToSelector b(pp)
 special _objc_opt_self objc_opt_self
+# Looking a class up by name crosses as it is, except that the guest is not
+# shown the native classes whose methods make arm64 tagged pointers on request:
+# the Swift runtime asks NSIndirectTaggedPointerString for one to bridge every
+# string literal (src/objcbridge.c, the Swift runtime).
+special _objc_lookUpClass objc_lookUpClass
+special _objc_getClass objc_getClass
 special _objc_release objc_release
 fn _objc_retain objc_retain p(p)
 fn _objc_retainAutorelease objc_retainAutorelease p(p)

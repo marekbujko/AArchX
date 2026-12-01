@@ -276,7 +276,7 @@
  * A Swift guest brings its own runtime: runtime/guest supplies the x86
  * libswiftCore of the swift.org toolchain in place of the host's, so every
  * Swift call stays guest code and only that runtime's Objective-C calls cross.
- * Most are ordinary crossings.  Four kinds are handled here.
+ * Most are ordinary crossings.  Five kinds are handled here.
  *
  * The runtime installs three hooks, objc_setHook_getClass,
  * objc_setHook_getImageName and objc_setHook_lazyClassNamer, each given the new
@@ -320,6 +320,20 @@
  * Retains are not routed: both runtimes keep a Swift object's count in the
  * same 64-bit header word, so a native retain, or a release that does not
  * reach zero, is already the right one.
+ *
+ * objc_lookUpClass and objc_getClass are specials that cross unchanged except
+ * for the classes g_ob_hidden_classes names, which they answer with nil.  The
+ * Swift runtime bridges a string literal to an NSString by asking
+ * NSIndirectTaggedPointerString, found by name, for
+ * +newIndirectTaggedNSStringWithConstantNullTerminatedASCIIBytes_:length_:,
+ * and the native class makes an arm64 tagged pointer even with
+ * OBJC_DISABLE_TAGGED_POINTERS set: tag in bit 63 and a payload scrambled per
+ * process.  x86_64 Swift takes bit 0 for the tag, so it read through about
+ * half of those strings as objects, a wild pointer with bit 63 set, and
+ * handed the rest to native code, which with tagged pointers switched off
+ * faults on them inside objc_msgSend.  Without the class the runtime takes the
+ * path it takes on a system that lacks one and makes a string object of its
+ * own.
  *
  * ---- what every crossing here shares ----
  * A send raises a bridge frame before it touches the receiver, naming the export,
@@ -401,6 +415,8 @@ static ObSym g_ob_setHook_getClass = OB_SYM(OCERZ_OBJC_LIBOBJC, "objc_setHook_ge
 static ObSym g_ob_setHook_getImageName = OB_SYM(OCERZ_OBJC_LIBOBJC, "objc_setHook_getImageName");
 static ObSym g_ob_setHook_lazyClassNamer = OB_SYM(OCERZ_OBJC_LIBOBJC, "objc_setHook_lazyClassNamer");
 static ObSym g_ob_opt_self = OB_SYM(OCERZ_OBJC_LIBOBJC, "objc_opt_self");
+static ObSym g_ob_lookUpClass = OB_SYM(OCERZ_OBJC_LIBOBJC, "objc_lookUpClass");
+static ObSym g_ob_getClass = OB_SYM(OCERZ_OBJC_LIBOBJC, "objc_getClass");
 static ObSym g_ob_opt_class = OB_SYM(OCERZ_OBJC_LIBOBJC, "objc_opt_class");
 static ObSym g_ob_alloc = OB_SYM(OCERZ_OBJC_LIBOBJC, "objc_alloc");
 static ObSym g_ob_alloc_init = OB_SYM(OCERZ_OBJC_LIBOBJC, "objc_alloc_init");
@@ -2599,6 +2615,9 @@ static ObVeneer g_ob_dprintf = {
 static ObVeneer g_ob_syslog = {
     "_syslog", OB_SYM(OCERZ_BRIDGE_LIBSYSTEM, "vsyslog"), "v(ip)", "v(ipp)", 1, OCERZ_OBJC_FMT_C,
 };
+static ObVeneer g_ob_asl_log = {
+    "_asl_log", OB_SYM(OCERZ_BRIDGE_LIBSYSTEM, "asl_vlog"), "i(ppip)", "i(ppipp)", 3, OCERZ_OBJC_FMT_C,
+};
 static ObVeneer g_ob_warn = {
     "_warn", OB_SYM(OCERZ_BRIDGE_LIBSYSTEM, "vwarn"), "v(p)", "v(pp)", 0, OCERZ_OBJC_FMT_C,
 };
@@ -2921,6 +2940,7 @@ int ocerz_fmt_asprintf(struct OcerzVM *vm, OcerzCPU *cpu) { return ob_veneer(vm,
 int ocerz_fmt_asprintf_l(struct OcerzVM *vm, OcerzCPU *cpu) { return ob_veneer(vm, cpu, &g_ob_asprintf_l); }
 int ocerz_fmt_dprintf(struct OcerzVM *vm, OcerzCPU *cpu) { return ob_veneer(vm, cpu, &g_ob_dprintf); }
 int ocerz_fmt_syslog(struct OcerzVM *vm, OcerzCPU *cpu) { return ob_veneer(vm, cpu, &g_ob_syslog); }
+int ocerz_fmt_asl_log(struct OcerzVM *vm, OcerzCPU *cpu) { return ob_veneer(vm, cpu, &g_ob_asl_log); }
 int ocerz_fmt_warn(struct OcerzVM *vm, OcerzCPU *cpu) { return ob_veneer(vm, cpu, &g_ob_warn); }
 int ocerz_fmt_warnx(struct OcerzVM *vm, OcerzCPU *cpu) { return ob_veneer(vm, cpu, &g_ob_warnx); }
 int ocerz_fmt_warnc(struct OcerzVM *vm, OcerzCPU *cpu) { return ob_veneer(vm, cpu, &g_ob_warnc); }
@@ -2946,6 +2966,7 @@ int ocerz_fmt_vasprintf(struct OcerzVM *vm, OcerzCPU *cpu) { return ob_va_veneer
 int ocerz_fmt_vasprintf_l(struct OcerzVM *vm, OcerzCPU *cpu) { return ob_va_veneer(vm, cpu, &g_ob_asprintf_l, "_vasprintf_l"); }
 int ocerz_fmt_vdprintf(struct OcerzVM *vm, OcerzCPU *cpu) { return ob_va_veneer(vm, cpu, &g_ob_dprintf, "_vdprintf"); }
 int ocerz_fmt_vsyslog(struct OcerzVM *vm, OcerzCPU *cpu) { return ob_va_veneer(vm, cpu, &g_ob_syslog, "_vsyslog"); }
+int ocerz_fmt_asl_vlog(struct OcerzVM *vm, OcerzCPU *cpu) { return ob_va_veneer(vm, cpu, &g_ob_asl_log, "_asl_vlog"); }
 int ocerz_fmt_vwarn(struct OcerzVM *vm, OcerzCPU *cpu) { return ob_va_veneer(vm, cpu, &g_ob_warn, "_vwarn"); }
 int ocerz_fmt_vwarnx(struct OcerzVM *vm, OcerzCPU *cpu) { return ob_va_veneer(vm, cpu, &g_ob_warnx, "_vwarnx"); }
 int ocerz_fmt_vwarnc(struct OcerzVM *vm, OcerzCPU *cpu) { return ob_va_veneer(vm, cpu, &g_ob_warnc, "_vwarnc"); }
@@ -3733,6 +3754,41 @@ static int ob_object_call(struct OcerzVM *vm, OcerzCPU *cpu, ObSym *s, const cha
 int ocerz_objc_opt_self(struct OcerzVM *vm, OcerzCPU *cpu)
 {
     return ob_object_call(vm, cpu, &g_ob_opt_self, "_objc_opt_self");
+}
+
+static const char *const g_ob_hidden_classes[] = {
+    "NSIndirectTaggedPointerString",
+};
+
+static int ob_class_is_hidden(const char *name)
+{
+    for (size_t k = 0; k < sizeof g_ob_hidden_classes / sizeof g_ob_hidden_classes[0]; k++)
+        if (strcmp(name, g_ob_hidden_classes[k]) == 0)
+            return 1;
+    return 0;
+}
+
+static int ob_class_by_name(struct OcerzVM *vm, OcerzCPU *cpu, ObSym *s, const char *export)
+{
+    uint64_t a = cpu->gpr[OCERZ_RDI];
+    const char *name = a ? ocerz_g2h(a) : NULL;
+    void *fn = ob_need(s);
+    struct OcerzBridgeFrame outer;
+    ocerz_bridge_raise(&outer, OCERZ_OBJC_LIBOBJC, export, "p(p)", fn);
+    void *cls = name && !ob_class_is_hidden(name) ? ((void *(*)(const char *))fn)(name) : NULL;
+    ocerz_bridge_lower(&outer);
+    ob_return(cpu, cls ? ocerz_h2g(cls) : 0);
+    return ob_settle(vm, cpu);
+}
+
+int ocerz_objc_lookUpClass(struct OcerzVM *vm, OcerzCPU *cpu)
+{
+    return ob_class_by_name(vm, cpu, &g_ob_lookUpClass, "_objc_lookUpClass");
+}
+
+int ocerz_objc_getClass(struct OcerzVM *vm, OcerzCPU *cpu)
+{
+    return ob_class_by_name(vm, cpu, &g_ob_getClass, "_objc_getClass");
 }
 
 int ocerz_objc_opt_class(struct OcerzVM *vm, OcerzCPU *cpu)

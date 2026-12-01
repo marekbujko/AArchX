@@ -8,6 +8,12 @@
 # Foundation fixture also checks that unset, empty and 0 values still refuse
 # it with exit 71.  Each
 # fixture skips separately when its own guest libraries are absent.
+#
+# native_foundation_literal bridges string literals to NSString, which the
+# guest runtime once did through an arm64 tagged pointer that x86_64 Swift
+# misread about half the time, so a single passing run proves nothing: it runs
+# twenty times under the JIT and five under the interpreter, and every run must
+# match.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 repo=$PWD
@@ -25,14 +31,17 @@ if ! command -v swiftc > /dev/null; then
 fi
 work=$(mktemp -d /tmp/ocerz-native-swift-overlay.XXXXXX)
 ran=0
-for test in native_dispatch_overlay native_foundation_overlay; do
+for test in native_dispatch_overlay native_foundation_overlay native_foundation_literal; do
     overlay=()
+    jit_runs=1
+    interpreter_runs=1
     case "$test" in
         native_dispatch_overlay)
             marker='guest override /usr/lib/swift/libswiftDispatch.dylib'
             need="$common usr/lib/swift/libswiftDispatch.dylib usr/lib/swift/libswiftDarwin.dylib usr/lib/swift/libswiftObjectiveC.dylib"
             ;;
-        native_foundation_overlay)
+        native_foundation_overlay|native_foundation_literal)
+            [ "$test" = native_foundation_literal ] && jit_runs=20 && interpreter_runs=5
             marker='guest override /usr/lib/swift/libswiftFoundation.dylib'
             need="$common usr/lib/swift/libswiftFoundation.dylib usr/lib/swift/libswiftCoreFoundation.dylib usr/lib/swift/libswiftCoreGraphics.dylib usr/lib/swift/libswiftIOKit.dylib usr/lib/swift/libswiftDispatch.dylib usr/lib/swift/libswiftDarwin.dylib usr/lib/swift/libswiftObjectiveC.dylib"
             overlay=(OCERZ_SWIFT_FOUNDATION_OVERLAY=1)
@@ -76,20 +85,24 @@ for test in native_dispatch_overlay native_foundation_overlay; do
     fi
     for engine in jit interpreter; do
         args=(-native -v)
-        if [ "$engine" = interpreter ]; then args+=(-no-jit); fi
-        env OCERZ_GUEST_ROOT="$root" OCERZ_BRIDGESTAT=1 ${overlay[@]+"${overlay[@]}"} \
-            /usr/bin/perl -e 'alarm 120; exec @ARGV' "$repo/ocerz" "${args[@]}" "$work/$test.x86_64" \
-            > "$work/$test.$engine.out" 2> "$work/$test.$engine.err"
-        if ! cmp -s "$work/$test.expected" "$work/$test.$engine.out"; then
-            echo "FAIL: native Swift overlay $test $engine differs from arm64" >&2
-            diff "$work/$test.expected" "$work/$test.$engine.out" >&2 || true
-            exit 1
-        fi
-        grep -q 'native mode, shared cache not mapped' "$work/$test.$engine.err"
-        grep -q 'guest override /usr/lib/swift/libswiftCore.dylib' "$work/$test.$engine.err"
-        grep -q "$marker" "$work/$test.$engine.err"
-        grep -Eq 'BRIDGESTAT.*crossings=[1-9][0-9]*' "$work/$test.$engine.err"
-        echo "PASS native Swift overlay $test $engine"
+        runs=$jit_runs
+        if [ "$engine" = interpreter ]; then args+=(-no-jit); runs=$interpreter_runs; fi
+        for run in $(seq 1 "$runs"); do
+            status=0
+            env OCERZ_GUEST_ROOT="$root" OCERZ_BRIDGESTAT=1 ${overlay[@]+"${overlay[@]}"} \
+                /usr/bin/perl -e 'alarm 120; exec @ARGV' "$repo/ocerz" "${args[@]}" "$work/$test.x86_64" \
+                > "$work/$test.$engine.out" 2> "$work/$test.$engine.err" || status=$?
+            if [ "$status" -ne 0 ] || ! cmp -s "$work/$test.expected" "$work/$test.$engine.out"; then
+                echo "FAIL: native Swift overlay $test $engine exited $status or differs from arm64 (run $run of $runs)" >&2
+                diff "$work/$test.expected" "$work/$test.$engine.out" >&2 || true
+                exit 1
+            fi
+            grep -q 'native mode, shared cache not mapped' "$work/$test.$engine.err"
+            grep -q 'guest override /usr/lib/swift/libswiftCore.dylib' "$work/$test.$engine.err"
+            grep -q "$marker" "$work/$test.$engine.err"
+            grep -Eq 'BRIDGESTAT.*crossings=[1-9][0-9]*' "$work/$test.$engine.err"
+        done
+        echo "PASS native Swift overlay $test $engine ($runs runs)"
     done
     ran=1
 done

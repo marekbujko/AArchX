@@ -156,11 +156,12 @@ static const char *const kBridged[] = {
     "_execvp", "_execvP", "_execl", "_execle", "_execlp", "_posix_spawn", "_posix_spawnp",
     "_posix_spawnattr_init", "_posix_spawn_file_actions_adddup2", "_system", "_popen",
     "_pclose", "_syslog", "_vsyslog", "_warn", "_warnx", "_swprintf", "_vswprintf",
+    "_asl_log", "_asl_vlog",
 };
 #define NBRIDGED (sizeof kBridged / sizeof kBridged[0])
 
 static const char *const kUnbridged[] = {
-    "_asl_log",
+    "_strfmon",
 };
 #define NUNBRIDGED (sizeof kUnbridged / sizeof kUnbridged[0])
 

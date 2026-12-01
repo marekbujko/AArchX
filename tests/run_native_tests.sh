@@ -72,7 +72,7 @@
 # 72 means
 # everything bound and the guest ran, and what is missing is the bridge behind
 # one export rather than the export itself; xbench_dyn no longer reaches it, so
-# bridge_unimpl pins it with a program whose only import is asl_log, which the
+# bridge_unimpl pins it with a program whose only import is strfmon, which the
 # virtual library exports and the bridge deliberately does not implement -- it
 # is variadic, Apple's arm64 passes variadic arguments on the stack where x86-64
 # passes them in registers, and no fixed signature can say where the named
@@ -80,9 +80,10 @@
 # callback a way back into guest code, and then printf, until M10 put a format
 # veneer in front of it that reads the format string to learn what every
 # argument is, and then scanf, until the scanf family grew the same kind of
-# veneer, and then syslog, until Steam's ipcserver needed one for it too. No
-# veneer stands in front of asl_log, and the generated database
-# keeps it a stub. Being the only import, it is also the
+# veneer, and then syslog, until Steam's ipcserver needed one for it too, and
+# then asl_log, until the Swift runtime, which reports its fatal errors through
+# it, needed one. No veneer stands in front of strfmon, and the generated
+# database keeps it a stub. Being the only import, it is also the
 # only symbol the bridge line can name, so that case pins the symbol as well as
 # the shape of the line, and it checks the fixture's import table with nm first
 # so that a toolchain which starts importing something else is reported as that
@@ -1352,7 +1353,7 @@ KERNEL=depchain
 KERNELS="depchain memcpy"
 SCALE=1000
 LIB=/usr/lib/libSystem.B.dylib
-UNIMPL_SYM=_asl_log
+UNIMPL_SYM=_strfmon
 BRIDGE_RE='^ocerz: bridge: [^ ]+ [^ ]+ not implemented$'
 NOBIND='ocerz: native: no bridge for '
 M0_SUMMARY='unresolved imports, which no virtual library exports'
@@ -1946,10 +1947,11 @@ int main(void)
 EOC
 
     cat > "$usrc" <<'EOC'
-int asl_log(void *, void *, int, const char *, ...);
+long strfmon(char *, unsigned long, const char *, ...);
+static char unimpl_buffer[32];
 int main(void)
 {
-    asl_log(0, 0, 7, "ocerz-unimpl %d", 1);
+    strfmon(unimpl_buffer, sizeof unimpl_buffer, "ocerz-unimpl %n", 1.0);
     return 0;
 }
 EOC
@@ -12803,7 +12805,8 @@ EOC
 # Functions the system exports and its headers do not declare, or declare only on request, were stubs for want of
 # a signature: isnan under its own name, lgamma_r, the realpath of old binaries, malloc's fork hooks,
 # pthread_time_constraint_max_parallelism, CoreFoundation's hash functions, objc_loadClassref, CoreVideo's Metal
-# texture cache, and CFUUIDCreateWithBytes with its seventeen arguments.  tools/sdkgen/overrides gives each one.
+# texture cache, CFUUIDCreateWithBytes with its seventeen arguments, and os_system_version_get_current_version,
+# which the Swift runtime asks behind every #available.  tools/sdkgen/overrides gives each one.
 # The cache-mode run also holds bsdthread_ctl's parallelism query, which answered 0 there.
 case_native_undeclared() {
     local name=native_undeclared reason="" d="$TMP/native_undeclared"
@@ -12837,6 +12840,8 @@ extern CFHashCode CFHashBytes(UInt8 *, CFIndex);
 extern CFHashCode CFStringHashCString(const uint8_t *, CFIndex);
 extern Class objc_loadClassref(Class *);
 extern CFTypeID CVMetalTextureCacheGetTypeID(void);
+struct os_system_version { unsigned int major, minor, patch; };
+extern int os_system_version_get_current_version(struct os_system_version *);
 int main(void)
 {
     unsigned bad = 0;
@@ -12878,6 +12883,13 @@ int main(void)
         static Class none;
         if (objc_loadClassref(&ref) != [NSMutableString class] || objc_loadClassref(&none) != Nil) bad |= 256;
         if (CVMetalTextureCacheGetTypeID() == 0 || CVMetalTextureCacheGetTypeID() == CVPixelBufferGetTypeID()) bad |= 512;
+        /* the Swift runtime's #available asks this; three words and 0, the version Foundation reports */
+        struct os_system_version v[2];
+        memset(v, 0xaa, sizeof v);
+        NSOperatingSystemVersion osv = [[NSProcessInfo processInfo] operatingSystemVersion];
+        if (os_system_version_get_current_version(&v[0]) != 0 || v[0].major != (unsigned)osv.majorVersion ||
+            v[0].minor != (unsigned)osv.minorVersion || v[0].patch != (unsigned)osv.patchVersion ||
+            v[1].major != 0xaaaaaaaau) bad |= 1024;
     }
     if (bad) printf("und bad:%x\n", bad); else printf("und ok\n");
     return bad != 0;
@@ -16038,6 +16050,81 @@ EOC
     record "$name" "$reason" "pcap_lib_version and pcap_dump_fopen agree with the arm64 builds"
 }
 
+# asl_log and asl_vlog are format veneers like syslog's.  The Swift runtime writes a fatal error to stderr and then
+# hands it to asl_log, so a Swift program that failed a cast stopped at the asl_log stub, exit 72, instead of with
+# its own message.  The fixture sends its messages to its own stdout through an ASL output file that prints the
+# message text alone, with a format whose arguments run past the integer and floating-point registers onto the
+# stack, and through asl_vlog with a va_list; the arm64 build is the oracle.
+case_native_asl_log() {
+    local name=native_asl_log reason="" d="$TMP/native_asl_log" rc mode
+    rm -rf "$d"; mkdir -p "$d"
+    if [ "$X86_CLANG" -ne 1 ]; then
+        echo "SKIP $name (no x86_64 clang toolchain)"
+        return
+    fi
+    cat > "$d/asl.c" <<'EOC'
+#include <asl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <unistd.h>
+static int through_va_list(asl_object_t client, int level, const char *format, ...)
+{
+    va_list arguments;
+    va_start(arguments, format);
+    int result = asl_vlog(client, NULL, level, format, arguments);
+    va_end(arguments);
+    return result;
+}
+int main(void)
+{
+    asl_object_t client = asl_open("ocerz-asl", "user", 0);
+    if (!client) return 1;
+    asl_set_filter(client, ASL_FILTER_MASK_UPTO(ASL_LEVEL_DEBUG));
+    if (asl_add_output_file(client, STDOUT_FILENO, ASL_MSG_FMT_MSG, ASL_TIME_FMT_SEC,
+                            ASL_FILTER_MASK_UPTO(ASL_LEVEL_DEBUG), ASL_ENCODE_NONE) != 0) return 2;
+    int a = asl_log(client, NULL, ASL_LEVEL_NOTICE, "plain %s", "text");
+    int b = asl_log(client, NULL, ASL_LEVEL_ERR, "%d %ld %u %c %s %.3f %x %lld %g %s %d %e", -7, 1234567890123L,
+                    42u, 'q', "past the registers", 2.5, 0xbeef, -99LL, 1.0 / 3.0, "and the stack", 8, 6.02e23);
+    int c = through_va_list(client, ASL_LEVEL_WARNING, "va_list %d %s %f %d %d %d %d", 1, "two", 3.0, 4, 5, 6, 7);
+    int d = asl_log(client, NULL, ASL_LEVEL_INFO, "%5.1f|%-6s|%03d|%%", 3.14159, "ab", 7);
+    asl_close(client);
+    printf("results %d %d %d %d\n", a, b, c, d);
+    return 0;
+}
+EOC
+    if ! clang -arch x86_64 -O1 -fno-stack-protector -Wno-deprecated-declarations -o "$d/asl" "$d/asl.c" >"$d/cc.log" 2>&1; then
+        record "$name" "the x86_64 fixture did not compile: $(grep -m1 error "$d/cc.log" | cut -c1-160)"
+        return
+    fi
+    if ! clang -arch arm64 -O1 -fno-stack-protector -Wno-deprecated-declarations -o "$d/asl.arm64" "$d/asl.c" >"$d/cc.arm64.log" 2>&1; then
+        record "$name" "the arm64 build did not compile, which leaves the case without its oracle: $(grep -m1 error "$d/cc.arm64.log" | cut -c1-160)"
+        return
+    fi
+    run_bounded "$d/arm64.out" "$d/arm64.err" "$d/asl.arm64"
+    rc=$?
+    if [ "$rc" != 0 ] || [ ! -s "$d/arm64.out" ]; then
+        record "$name" "the arm64 oracle exited $rc with '$(head -1 "$d/arm64.out")'"
+        return
+    fi
+    for mode in jit nojit; do
+        if [ "$mode" = jit ]; then
+            run_bounded "$d/$mode.out" "$d/$mode.err" env OCERZ_NO_CACHE_HOLDER=1 "$OCERZ" -v -native "$d/asl"
+        else
+            run_bounded "$d/$mode.out" "$d/$mode.err" env OCERZ_NO_CACHE_HOLDER=1 "$OCERZ" -v -native -no-jit "$d/asl"
+        fi
+        rc=$?
+        if [ -z "$reason" ]; then
+            reason="$(native_run_reason "$rc" "$d/$mode.out" "$d/$mode.err")"
+            if [ -n "$reason" ]; then
+                reason="$mode: $reason"
+            elif ! cmp -s "$d/$mode.out" "$d/arm64.out"; then
+                reason="$mode does not agree byte for byte with the arm64 build: $(diff "$d/arm64.out" "$d/$mode.out" | head -3 | tr '\n' ' ')"
+            fi
+        fi
+    done
+    record "$name" "$reason" "asl_log and asl_vlog format past the registers as the arm64 build does"
+}
+
 # libRosetta has no .tbd and no header in the SDK, and is opened by name all the same: Apple's libd3dshared, which a
 # Wine built with the Game Porting Toolkit loads for every 32-bit Windows program, calls rosetta_get_runtime_version
 # through the pointer dlsym gave it without looking at it.  The version is the native library's, so the arm64 build
@@ -16921,6 +17008,7 @@ case_bad_mode
 case_empty_mode
 case_native_static
 case_native_libpcap
+case_native_asl_log
 case_native_rosetta
 case_native_low_fastcall
 case_native_leaf_low
