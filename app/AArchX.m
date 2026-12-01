@@ -18,9 +18,11 @@
  * ones that were there when it was switched.  tests/run_app_tests.sh builds
  * this file with AARCHX_APP_TEST and runs what it writes.  -fex, FEX-Emu's translator in place
  * of AArchX's, applies to 64-bit Intel Mac programs only: 32-bit ones and Wine
- * need memory FEXCore cannot be given.
+ * need memory FEXCore cannot be given.  The app also keeps itself up to date:
+ * see "updates" below.
  */
 #import <AppKit/AppKit.h>
+#include <CommonCrypto/CommonDigest.h>
 #include <mach-o/fat.h>
 #include <mach-o/loader.h>
 #include <signal.h>
@@ -541,6 +543,297 @@ static void clear_own_quarantine(void)
     }
 }
 
+
+/*
+ * ---- updates ----
+ * A day apart at most, the app asks GitHub which release of AArchX is the
+ * latest and offers it when it is newer than itself.  What it can do then
+ * depends on how this copy got here.  The self-contained app, the one in the
+ * disk image and the zip, replaces itself: the release's AArchX.zip is
+ * fetched, its SHA-256 compared with the .sha256 file published beside it,
+ * unpacked next to the app, checked to be the version that was offered and to
+ * carry a signature that verifies, and moved into the app's place.  The app
+ * the one-line installer put in ~/Applications replaces ~/.aarchx with the
+ * release's archive as the installer does, keeping the 32-bit runtimes, and
+ * itself with the app in it.  A copy Homebrew installed is Homebrew's to
+ * change, so the user is given its command, and any other copy the release's
+ * page.
+ *
+ * Nothing here is signed with an identity Apple issued, so what vouches for
+ * a download is GitHub's TLS and the checksum from the same release, and
+ * files are taken from this repository's release downloads only.  Nothing
+ * about the user is sent: the request names the app's version.  The defaults
+ * key UpdateCheckOff turns the daily question off, and UpdateAutomatically
+ * installs a release that is found without asking, when nothing is running.
+ * An update is never put in while a program runs: its ocerz would be moved
+ * from under it.
+ */
+static NSString *const UPDATE_FEED = @"https://api.github.com/repos/mont127/AArchX/releases/latest";
+static NSString *const UPDATE_DOWNLOADS = @"https://github.com/mont127/AArchX/releases/download/";
+
+/* -1, 0 or 1 for two dotted versions compared field by field as numbers, so that 1.0.10 is newer than 1.0.9. */
+static int version_compare(NSString *a, NSString *b)
+{
+    NSArray<NSString *> *x = [a componentsSeparatedByString:@"."], *y = [b componentsSeparatedByString:@"."];
+    for (NSUInteger i = 0; i < MAX(x.count, y.count); i++) {
+        NSInteger p = i < x.count ? x[i].integerValue : 0, q = i < y.count ? y[i].integerValue : 0;
+        if (p != q)
+            return p < q ? -1 : 1;
+    }
+    return 0;
+}
+
+/* How the AArchX this app runs was installed, which decides how it can be replaced. */
+enum { INSTALL_BUNDLED, INSTALL_HOME, INSTALL_HOMEBREW, INSTALL_OTHER };
+static int install_kind(NSString *bundle, NSString *ocerz, NSString *home)
+{
+    NSString *real_bundle = bundle.stringByResolvingSymlinksInPath;
+    NSString *real_ocerz = ocerz.stringByResolvingSymlinksInPath ?: @"";
+    for (NSString *p in @[ real_bundle, real_ocerz ])
+        if ([p rangeOfString:@"/Caskroom/"].location != NSNotFound || [p rangeOfString:@"/Cellar/"].location != NSNotFound)
+            return INSTALL_HOMEBREW;
+    if ([real_ocerz hasPrefix:[real_bundle stringByAppendingString:@"/Contents/Resources/aarchx/"]])
+        return INSTALL_BUNDLED;
+    if ([real_ocerz isEqualToString:[home stringByAppendingPathComponent:@"ocerz"].stringByResolvingSymlinksInPath])
+        return INSTALL_HOME;
+    return INSTALL_OTHER;
+}
+
+/* A release as the feed describes it: its version, its page, and the address of each of its files by name. */
+@interface Release : NSObject
+@property(copy) NSString *version;
+@property(copy) NSString *page;
+@property(strong) NSDictionary<NSString *, NSString *> *files;
+@end
+@implementation Release
+@end
+
+static Release *release_from_feed(NSData *json)
+{
+    id top = json ? [NSJSONSerialization JSONObjectWithData:json options:0 error:nil] : nil;
+    if (![top isKindOfClass:[NSDictionary class]])
+        return nil;
+    NSDictionary *d = top;
+    NSString *tag = d[@"tag_name"];
+    if (![tag isKindOfClass:[NSString class]] || [d[@"draft"] boolValue] || [d[@"prerelease"] boolValue])
+        return nil;
+    Release *r = [Release new];
+    r.version = [tag hasPrefix:@"v"] ? [tag substringFromIndex:1] : tag;
+    NSCharacterSet *other = [NSCharacterSet characterSetWithCharactersInString:@"0123456789."].invertedSet;
+    if (!r.version.length || [r.version rangeOfCharacterFromSet:other].location != NSNotFound)
+        return nil;
+    r.page = [d[@"html_url"] isKindOfClass:[NSString class]] ? d[@"html_url"] : nil;
+    NSMutableDictionary *files = [NSMutableDictionary dictionary];
+    NSArray *assets = [d[@"assets"] isKindOfClass:[NSArray class]] ? d[@"assets"] : @[];
+    for (NSDictionary *a in assets)
+        if ([a isKindOfClass:[NSDictionary class]] && [a[@"name"] isKindOfClass:[NSString class]] &&
+            [a[@"browser_download_url"] isKindOfClass:[NSString class]])
+            files[a[@"name"]] = a[@"browser_download_url"];
+    r.files = files;
+    return r;
+}
+
+static NSString *app_version(void)
+{
+    return [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0";
+}
+
+/* The bytes at an address, or nil with *why set.  It waits for the answer, so it is not for the main thread.
+ * `anywhere` is the tests', which serve a release from a folder: the app itself asks GitHub's API for the feed
+ * and takes files from this repository's release downloads, and refuses any other address before asking it. */
+static NSData *update_fetch(NSString *address, BOOL anywhere, NSString **why)
+{
+    NSURL *url = [NSURL URLWithString:address];
+    if (!url || (!anywhere && ![address isEqualToString:UPDATE_FEED] && ![address hasPrefix:UPDATE_DOWNLOADS])) {
+        *why = [NSString stringWithFormat:@"the release names an address that is not one of AArchX's downloads: %@", address];
+        return nil;
+    }
+    if (url.isFileURL) {
+        NSData *d = [NSData dataWithContentsOfURL:url];
+        if (!d)
+            *why = [NSString stringWithFormat:@"cannot read %@", url.path];
+        return d;
+    }
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url
+                                                           cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                       timeoutInterval:60];
+    [request setValue:[@"AArchX/" stringByAppendingString:app_version()] forHTTPHeaderField:@"User-Agent"];
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration ephemeralSessionConfiguration]];
+    __block NSData *got = nil;
+    __block NSString *failure = nil;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    [[session dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        NSInteger status = [response isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)response).statusCode : 0;
+        if (error)
+            failure = error.localizedDescription;
+        else if (status != 200)
+            failure = [NSString stringWithFormat:@"the server answered %ld", (long)status];
+        else
+            got = data;
+        dispatch_semaphore_signal(done);
+    }] resume];
+    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    [session finishTasksAndInvalidate];
+    if (!got)
+        *why = failure ?: @"no answer";
+    return got;
+}
+
+static NSString *sha256_hex(NSData *d)
+{
+    unsigned char h[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(d.bytes, (CC_LONG)d.length, h);
+    NSMutableString *s = [NSMutableString string];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++)
+        [s appendFormat:@"%02x", h[i]];
+    return s;
+}
+
+/* A file of the release, and only if it is the one its .sha256 file names. */
+static NSData *release_file(Release *r, NSString *name, BOOL anywhere, NSString **why)
+{
+    NSString *at = r.files[name], *sum_at = r.files[[name stringByAppendingString:@".sha256"]];
+    if (!at || !sum_at) {
+        *why = [NSString stringWithFormat:@"release %@ has no %@ with a checksum", r.version, name];
+        return nil;
+    }
+    NSData *sum = update_fetch(sum_at, anywhere, why);
+    if (!sum)
+        return nil;
+    NSString *said = [[NSString alloc] initWithData:sum encoding:NSUTF8StringEncoding] ?: @"";
+    NSString *want = [said componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].firstObject.lowercaseString;
+    if (want.length != 2 * CC_SHA256_DIGEST_LENGTH) {
+        *why = @"the release's checksum file does not hold a SHA-256";
+        return nil;
+    }
+    NSData *d = update_fetch(at, anywhere, why);
+    if (!d)
+        return nil;
+    if (![sha256_hex(d) isEqualToString:want]) {
+        *why = [NSString stringWithFormat:@"%@ is not the file the release's checksum names", name];
+        return nil;
+    }
+    return d;
+}
+
+static int run_tool(NSString *tool, NSArray<NSString *> *arguments)
+{
+    NSTask *t = [NSTask new];
+    t.executableURL = [NSURL fileURLWithPath:tool];
+    t.arguments = arguments;
+    t.standardOutput = [NSFileHandle fileHandleWithNullDevice];
+    t.standardError = [NSFileHandle fileHandleWithNullDevice];
+    if (![t launchAndReturnError:nil])
+        return -1;
+    [t waitUntilExit];
+    return t.terminationStatus;
+}
+
+/* A folder beside `path`, on its volume, so that moving something out of it into place is a rename. */
+static NSString *update_workplace(NSString *path)
+{
+    NSString *work = [path.stringByDeletingLastPathComponent
+        stringByAppendingPathComponent:[@".aarchx-update-" stringByAppendingString:[NSUUID UUID].UUIDString]];
+    return [[NSFileManager defaultManager] createDirectoryAtPath:work withIntermediateDirectories:NO attributes:nil error:nil] ? work : nil;
+}
+
+/* Puts the self-contained app of a release where `bundle` is.  The old app goes back if the new one cannot be
+ * moved in, and nothing of the attempt is left beside it either way. */
+static BOOL install_bundled_update(NSData *zip, NSString *version, NSString *bundle, NSString **why)
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if ([bundle rangeOfString:@"/AppTranslocation/"].location != NSNotFound) {
+        *why = @"macOS is running this AArchX from a temporary copy. Move it to Applications and open it from there.";
+        return NO;
+    }
+    NSString *work = update_workplace(bundle);
+    if (!work) {
+        *why = [NSString stringWithFormat:@"the folder %@ is in cannot be written to", bundle.lastPathComponent];
+        return NO;
+    }
+    NSString *archive = [work stringByAppendingPathComponent:@"AArchX.zip"];
+    NSString *fresh = [work stringByAppendingPathComponent:@"AArchX.app"], *old = [work stringByAppendingPathComponent:@"old.app"];
+    NSDictionary *info = nil;
+    BOOL ok = NO;
+    if (![zip writeToFile:archive atomically:NO])
+        *why = @"the download could not be written";
+    else if (run_tool(@"/usr/bin/ditto", @[ @"-x", @"-k", archive, work ]) != 0)
+        *why = @"the download does not unpack";
+    else if (!(info = [NSDictionary dictionaryWithContentsOfFile:[fresh stringByAppendingPathComponent:@"Contents/Info.plist"]]) ||
+             ![info[@"CFBundleShortVersionString"] isEqual:version])
+        *why = [NSString stringWithFormat:@"the download is not AArchX %@", version];
+    else if (![fm isExecutableFileAtPath:[fresh stringByAppendingPathComponent:@"Contents/MacOS/AArchX"]] ||
+             ![fm isExecutableFileAtPath:[fresh stringByAppendingPathComponent:@"Contents/Resources/aarchx/ocerz"]])
+        *why = @"the download is not a whole AArchX";
+    else if (run_tool(@"/usr/bin/codesign", @[ @"--verify", @"--strict", @"--deep", fresh ]) != 0)
+        *why = @"the download's signature does not verify";
+    else if (![fm moveItemAtPath:bundle toPath:old error:nil])
+        *why = [NSString stringWithFormat:@"%@ cannot be moved aside", bundle.lastPathComponent];
+    else if (![fm moveItemAtPath:fresh toPath:bundle error:nil]) {
+        [fm moveItemAtPath:old toPath:bundle error:nil];
+        *why = @"the new app could not be moved into place";
+    } else
+        ok = YES;
+    [fm removeItemAtPath:work error:nil];
+    return ok;
+}
+
+static NSString *ocerz_version(NSString *ocerz);
+
+/* Puts a release's archive where ~/.aarchx (`home`) is, as docs/install.sh does: the 32-bit runtimes a user
+ * fetched once are kept, and the app the archive carries takes the place of `app`, the one the installer put in
+ * ~/Applications, when there is one. */
+static BOOL install_home_update(NSData *archive, NSString *version, NSString *home, NSString *app, NSString **why)
+{
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *work = update_workplace(home);
+    if (!work) {
+        *why = [NSString stringWithFormat:@"the folder %@ is in cannot be written to", home.lastPathComponent];
+        return NO;
+    }
+    NSString *file = [work stringByAppendingPathComponent:@"aarchx.tar.gz"];
+    NSString *fresh = [work stringByAppendingPathComponent:@"aarchx"], *old = [work stringByAppendingPathComponent:@"old"];
+    NSString *fresh_ocerz = [fresh stringByAppendingPathComponent:@"ocerz"];
+    BOOL ok = NO;
+    if (![archive writeToFile:file atomically:NO])
+        *why = @"the download could not be written";
+    else if (run_tool(@"/usr/bin/tar", @[ @"-xzf", file, @"-C", work ]) != 0)
+        *why = @"the download does not unpack";
+    else if (![fm isExecutableFileAtPath:fresh_ocerz] ||
+             ![ocerz_version(fresh_ocerz) isEqualToString:[@"AArchX " stringByAppendingString:version]])
+        *why = [NSString stringWithFormat:@"the download is not AArchX %@", version];
+    else if (![fm moveItemAtPath:home toPath:old error:nil])
+        *why = [NSString stringWithFormat:@"%@ cannot be moved aside", home];
+    else if (![fm moveItemAtPath:fresh toPath:home error:nil]) {
+        [fm moveItemAtPath:old toPath:home error:nil];
+        *why = @"the new files could not be moved into place";
+    } else {
+        ok = YES;
+        NSString *kept = [old stringByAppendingPathComponent:@"runtime/guest32"];
+        NSString *keep_at = [home stringByAppendingPathComponent:@"runtime/guest32"];
+        if ([fm fileExistsAtPath:kept] && ![fm fileExistsAtPath:keep_at])
+            [fm moveItemAtPath:kept toPath:keep_at error:nil];
+        NSString *new_app = [home stringByAppendingPathComponent:@"AArchX.app"];
+        NSString *old_app = [work stringByAppendingPathComponent:@"old.app"];
+        if (app.length && [fm fileExistsAtPath:new_app] && [fm fileExistsAtPath:app] && [fm moveItemAtPath:app toPath:old_app error:nil] &&
+            ![fm moveItemAtPath:new_app toPath:app error:nil])
+            [fm moveItemAtPath:old_app toPath:app error:nil];
+    }
+    [fm removeItemAtPath:work error:nil];
+    return ok;
+}
+
+/* Opens `bundle` once this process is gone, and ends it. */
+static void relaunch(NSString *bundle)
+{
+    NSTask *t = [NSTask new];
+    t.executableURL = [NSURL fileURLWithPath:@"/bin/sh"];
+    t.arguments = @[ @"-c", @"while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; exec /usr/bin/open \"$2\"", @"sh",
+                     [NSString stringWithFormat:@"%d", getpid()], bundle ];
+    [t launchAndReturnError:nil];
+    [NSApp terminate:nil];
+}
+
 /* What `ocerz version` prints, e.g. "AArchX 0.7". */
 static NSString *ocerz_version(NSString *ocerz)
 {
@@ -650,6 +943,7 @@ static int program_kind(NSString *path, NSString **why)
 @property(strong) NSTextField *footer;
 @property(strong) NSMutableArray<Run *> *runs;
 @property(strong) NSMutableArray<Item *> *items;
+@property BOOL updateBusy;          /* a check or an install is under way */
 - (void)addPaths:(NSArray<NSString *> *)paths run:(BOOL)run;
 - (void)runItem:(Item *)item native:(BOOL)native;
 - (void)runItem:(Item *)item native:(BOOL)native fex:(BOOL)fex;
@@ -848,6 +1142,167 @@ static int program_kind(NSString *path, NSString **why)
 {
     [self.window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
+    /* once the window is up, and then every hour in case the app stays open for days */
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self updateCheckIfDue]; });
+    [NSTimer scheduledTimerWithTimeInterval:3600 repeats:YES block:^(NSTimer *t) { [self updateCheckIfDue]; }];
+}
+
+/* ---- updates: see the functions of that name above ---- */
+
+- (BOOL)anythingRunning
+{
+    for (Run *r in self.runs)
+        if (r.task.running)
+            return YES;
+    return NO;
+}
+
+- (void)say:(NSString *)message details:(NSString *)details
+{
+    NSAlert *a = [NSAlert new];
+    a.messageText = message;
+    a.informativeText = details ?: @"";
+    [a runModal];
+}
+
+- (void)updateCheckIfDue
+{
+    NSUserDefaults *settings = [NSUserDefaults standardUserDefaults];
+    NSDate *last = [settings objectForKey:@"UpdateLastCheck"];
+    if ([settings boolForKey:@"UpdateCheckOff"] || ([last isKindOfClass:[NSDate class]] && -last.timeIntervalSinceNow < 24 * 3600))
+        return;
+    [self updateCheckAsked:NO];
+}
+
+- (void)checkForUpdates:(id)sender
+{
+    [self updateCheckAsked:YES];
+}
+
+/* Asks which release is the latest.  One the user asked for says how it ended whatever that is; the daily one
+ * speaks only when there is something newer. */
+- (void)updateCheckAsked:(BOOL)asked
+{
+    if (self.updateBusy)
+        return;
+    self.updateBusy = YES;
+    [[NSUserDefaults standardUserDefaults] setObject:[NSDate date] forKey:@"UpdateLastCheck"];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSString *why = nil;
+        NSData *feed = update_fetch(UPDATE_FEED, NO, &why);
+        Release *release = feed ? release_from_feed(feed) : nil;
+        if (feed && !release)
+            why = @"GitHub's answer did not describe a release";
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.updateBusy = NO;
+            if (!release) {
+                if (asked)
+                    [self say:@"AArchX could not look for an update" details:why];
+            } else if (version_compare(release.version, app_version()) <= 0) {
+                if (asked)
+                    [self say:[NSString stringWithFormat:@"AArchX %@ is the latest version", app_version()] details:nil];
+            } else {
+                [self updateFound:release asked:asked];
+            }
+        });
+    });
+}
+
+- (void)updateFound:(Release *)release asked:(BOOL)asked
+{
+    NSUserDefaults *settings = [NSUserDefaults standardUserDefaults];
+    NSString *home = [NSHomeDirectory() stringByAppendingPathComponent:@".aarchx"];
+    int kind = install_kind([NSBundle mainBundle].bundlePath, find_ocerz(), home);
+    BOOL replaceable = kind == INSTALL_BUNDLED || kind == INSTALL_HOME;
+    if (!asked && replaceable && [settings boolForKey:@"UpdateAutomatically"]) {
+        if (![self anythingRunning])            /* otherwise tomorrow's check, or the next start, finds it again */
+            [self updateInstall:release kind:kind quiet:YES];
+        return;
+    }
+    NSAlert *a = [NSAlert new];
+    a.messageText = [NSString stringWithFormat:@"AArchX %@ is available", release.version];
+    NSString *have = [NSString stringWithFormat:@"You have %@. ", app_version()];
+    if (kind == INSTALL_HOMEBREW) {
+        a.informativeText = [have stringByAppendingString:@"This copy was installed with Homebrew, which updates it with:\n\nbrew upgrade --cask aarchx"];
+        [a addButtonWithTitle:@"Copy Command"];
+    } else if (!replaceable) {
+        a.informativeText = [have stringByAppendingString:@"This copy runs an ocerz it did not install, so it cannot replace itself."];
+        [a addButtonWithTitle:@"Open the Release"];
+    } else {
+        a.informativeText = [have stringByAppendingString:@"The update comes from the release on GitHub, is checked against the release's SHA-256, and takes this copy's place."];
+        [a addButtonWithTitle:@"Update Now"];
+        a.showsSuppressionButton = YES;
+        a.suppressionButton.title = @"Install updates without asking from now on";
+        a.suppressionButton.state = [settings boolForKey:@"UpdateAutomatically"] ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    [a addButtonWithTitle:@"Later"];
+    if (release.page.length && replaceable)
+        [a addButtonWithTitle:@"Release Notes"];
+    NSModalResponse chosen = [a runModal];
+    if (replaceable)
+        [settings setBool:a.suppressionButton.state == NSControlStateValueOn forKey:@"UpdateAutomatically"];
+    NSURL *page = release.page.length ? [NSURL URLWithString:release.page] : nil;
+    if (chosen == NSAlertThirdButtonReturn && page) {
+        [[NSWorkspace sharedWorkspace] openURL:page];
+    } else if (chosen == NSAlertFirstButtonReturn) {
+        if (kind == INSTALL_HOMEBREW) {
+            [[NSPasteboard generalPasteboard] clearContents];
+            [[NSPasteboard generalPasteboard] setString:@"brew upgrade --cask aarchx" forType:NSPasteboardTypeString];
+        } else if (!replaceable) {
+            if (page)
+                [[NSWorkspace sharedWorkspace] openURL:page];
+        } else {
+            [self updateInstall:release kind:kind quiet:NO];
+        }
+    }
+}
+
+/* Fetches the release's file for this kind of copy, puts it in place and starts the new app.  A quiet install
+ * is the automatic one: when it cannot be done it says nothing and the next check tries again. */
+- (void)updateInstall:(Release *)release kind:(int)kind quiet:(BOOL)quiet
+{
+    if (self.updateBusy)
+        return;
+    if ([self anythingRunning]) {
+        if (!quiet)
+            [self say:@"Programs are still running"
+              details:@"An update replaces the ocerz they run on. Stop them or wait for them to end, then choose Check for Updates again."];
+        return;
+    }
+    self.updateBusy = YES;
+    self.footer.stringValue = [NSString stringWithFormat:@"Downloading AArchX %@…", release.version];
+    NSString *bundle = [NSBundle mainBundle].bundlePath;
+    NSString *home = [NSHomeDirectory() stringByAppendingPathComponent:@".aarchx"];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSString *why = nil;
+        BOOL ok = NO;
+        NSData *file = release_file(release, kind == INSTALL_BUNDLED ? @"AArchX.zip" : @"aarchx-macos-arm64.tar.gz", NO, &why);
+        if (file)
+            ok = kind == INSTALL_BUNDLED ? install_bundled_update(file, release.version, bundle, &why)
+                                         : install_home_update(file, release.version, home, bundle, &why);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.updateBusy = NO;
+            if (ok) {
+                relaunch(bundle);
+                return;
+            }
+            [self updateFooter];
+            if (!quiet)
+                [self say:[NSString stringWithFormat:@"AArchX %@ was not installed", release.version] details:why];
+        });
+    });
+}
+
+- (void)toggleUpdateCheck:(id)sender
+{
+    NSUserDefaults *settings = [NSUserDefaults standardUserDefaults];
+    [settings setBool:![settings boolForKey:@"UpdateCheckOff"] forKey:@"UpdateCheckOff"];
+}
+
+- (void)toggleUpdateAutomatically:(id)sender
+{
+    NSUserDefaults *settings = [NSUserDefaults standardUserDefaults];
+    [settings setBool:![settings boolForKey:@"UpdateAutomatically"] forKey:@"UpdateAutomatically"];
 }
 
 - (void)applicationDidBecomeActive:(NSNotification *)n
@@ -881,6 +1336,11 @@ static int program_kind(NSString *path, NSString **why)
     [bar addItem:appItem];
     NSMenu *appMenu = [NSMenu new];
     [appMenu addItemWithTitle:@"About AArchX" action:@selector(orderFrontStandardAboutPanel:) keyEquivalent:@""];
+    [appMenu addItem:[NSMenuItem separatorItem]];
+    for (NSArray *entry in @[ @[ @"Check for Updates…", NSStringFromSelector(@selector(checkForUpdates:)) ],
+                              @[ @"Look for Updates Every Day", NSStringFromSelector(@selector(toggleUpdateCheck:)) ],
+                              @[ @"Install Updates Without Asking", NSStringFromSelector(@selector(toggleUpdateAutomatically:)) ] ])
+        [appMenu addItemWithTitle:entry[0] action:NSSelectorFromString(entry[1]) keyEquivalent:@""].target = self;
     [appMenu addItem:[NSMenuItem separatorItem]];
     [appMenu addItemWithTitle:@"Hide AArchX" action:@selector(hide:) keyEquivalent:@"h"];
     [appMenu addItemWithTitle:@"Quit AArchX" action:@selector(terminate:) keyEquivalent:@"q"];
@@ -1763,6 +2223,17 @@ static int program_kind(NSString *path, NSString **why)
     if (a == @selector(choose:) || a == @selector(performClose:) || a == @selector(showLibrary:) ||
         a == @selector(showActivity:))
         return YES;
+    NSUserDefaults *settings = [NSUserDefaults standardUserDefaults];
+    if (a == @selector(checkForUpdates:))
+        return !self.updateBusy;
+    if (a == @selector(toggleUpdateCheck:)) {
+        item.state = [settings boolForKey:@"UpdateCheckOff"] ? NSControlStateValueOff : NSControlStateValueOn;
+        return YES;
+    }
+    if (a == @selector(toggleUpdateAutomatically:)) {
+        item.state = [settings boolForKey:@"UpdateAutomatically"] ? NSControlStateValueOn : NSControlStateValueOff;
+        return YES;
+    }
     Run *r = [self clickedRun];
     if (!r)
         return NO;
@@ -1870,6 +2341,45 @@ int main(int argc, const char **argv)
         if ([verb isEqualToString:@"refresh"]) {
             refresh_crossover();
             return 0;
+        }
+        /* the updater, against a release served from a folder: what each prints is what the test compares */
+        NSString *third = argc > 3 ? @(argv[3]) : @"", *fourth = argc > 4 ? @(argv[4]) : @"";
+        NSString *why = @"";
+        if ([verb isEqualToString:@"vercmp"]) {
+            printf("%d\n", version_compare(what, third));
+            return 0;
+        }
+        if ([verb isEqualToString:@"kind"]) {
+            printf("%s\n", (const char *[]){ "bundled", "home", "homebrew", "other" }[install_kind(what, third, fourth)]);
+            return 0;
+        }
+        if ([verb isEqualToString:@"refuses"]) {
+            if (update_fetch(what, NO, &why))
+                return 1;
+            printf("%s\n", [why hasPrefix:@"the release names an address that is not one of AArchX's downloads"] ? "refused unasked" : why.UTF8String);
+            return 0;
+        }
+        if ([verb isEqualToString:@"feed"]) {
+            Release *release = release_from_feed([NSData dataWithContentsOfFile:what]);
+            if (!release)
+                return 1;
+            printf("%s %s\n", release.version.UTF8String,
+                   release.files[@"AArchX.zip"] && release.files[@"AArchX.zip.sha256"] && release.files[@"aarchx-macos-arm64.tar.gz"] &&
+                   release.files[@"aarchx-macos-arm64.tar.gz.sha256"] ? "with both files and their checksums" : "INCOMPLETE");
+            return 0;
+        }
+        if ([verb isEqualToString:@"update-app"] || [verb isEqualToString:@"update-home"]) {
+            Release *release = release_from_feed([NSData dataWithContentsOfFile:what]);
+            if (!release) {
+                printf("the feed does not describe a release\n");
+                return 1;
+            }
+            BOOL whole = [verb isEqualToString:@"update-app"];
+            NSData *file = release_file(release, whole ? @"AArchX.zip" : @"aarchx-macos-arm64.tar.gz", YES, &why);
+            BOOL ok = file && (whole ? install_bundled_update(file, release.version, third, &why)
+                                     : install_home_update(file, release.version, third, fourth, &why));
+            printf("%s\n", ok ? [@"installed " stringByAppendingString:release.version].UTF8String : why.UTF8String);
+            return ok ? 0 : 1;
         }
         return 2;
     }

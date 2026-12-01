@@ -225,5 +225,116 @@ else
     echo "SKIP app disk image case (hdiutil could not make or open an image)"
 fi
 
+# ---- updates: the app's own updater against a release served from a folder.  A stand-in app is a bundle with a
+# compiled main program, an ocerz that says its version, and an ad-hoc signature, zipped as the release's is; the
+# feed is the JSON GitHub's API gives, its addresses file URLs, which only this test build of the app accepts.
+expect "1.0.10 is newer than 1.0.9" "1" "$(app vercmp 1.0.10 1.0.9)"
+expect "1.0.7 is older than 1.1" "-1" "$(app vercmp 1.0.7 1.1)"
+expect "1.0 and 1.0.0 are the same version" "0" "$(app vercmp 1.0 1.0.0)"
+expect "an app with ocerz inside is the self-contained kind" "bundled" "$(app kind /x/AArchX.app /x/AArchX.app/Contents/Resources/aarchx/ocerz /h/.aarchx)"
+expect "an app beside the installer's files is the installer's kind" "home" "$(app kind /x/AArchX.app /h/.aarchx/ocerz /h/.aarchx)"
+expect "an ocerz under Homebrew's Caskroom is Homebrew's" "homebrew" "$(app kind /x/AArchX.app /opt/homebrew/Caskroom/aarchx/1.0/aarchx/ocerz /h/.aarchx)"
+expect "any other ocerz is not the app's to replace" "other" "$(app kind /x/AArchX.app /usr/local/bin/ocerz /h/.aarchx)"
+expect "a file address is refused before it is read" "refused unasked" "$(app refuses "file://$work/ocerz-a")"
+expect "another site is refused before it is asked" "refused unasked" "$(app refuses "https://example.invalid/AArchX.zip")"
+expect "another repository's release is refused" "refused unasked" "$(app refuses "https://github.com/someone/else/releases/download/v9/AArchX.zip")"
+
+printf 'int main(void) { return 0; }\n' > "$work/main.c"
+clang -arch arm64 -o "$work/main" "$work/main.c" 2> /dev/null
+make_app() { # folder, version, "whole" for one with ocerz inside
+    local at="$1/AArchX.app"
+    rm -rf "$at"; mkdir -p "$at/Contents/MacOS" "$at/Contents/Resources"
+    cp "$work/main" "$at/Contents/MacOS/AArchX"
+    printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleExecutable</key><string>AArchX</string><key>CFBundleIdentifier</key><string>test.aarchx.app</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleShortVersionString</key><string>%s</string></dict></plist>\n' "$2" > "$at/Contents/Info.plist"
+    if [ "${3:-}" = whole ]; then
+        mkdir -p "$at/Contents/Resources/aarchx"
+        printf '#!/bin/sh\necho "AArchX %s"\n' "$2" > "$at/Contents/Resources/aarchx/ocerz"
+        chmod 755 "$at/Contents/Resources/aarchx/ocerz"
+    fi
+    codesign --force -s - "$at" 2> /dev/null
+}
+app_version_of() { /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$1/Contents/Info.plist" 2> /dev/null; }
+make_feed() { # folder, version the feed claims, the files
+    local dir="$1" claims="$2" list="" f; shift 2
+    for f in "$@"; do
+        shasum -a 256 "$dir/$f" | awk '{ print $1 "  '"$f"'" }' > "$dir/$f.sha256"
+        list="$list{\"name\":\"$f\",\"browser_download_url\":\"file://$dir/$f\"},{\"name\":\"$f.sha256\",\"browser_download_url\":\"file://$dir/$f.sha256\"},"
+    done
+    printf '{"tag_name":"v%s","html_url":"https://example.invalid/release","draft":false,"prerelease":false,"assets":[%s]}\n' "$claims" "${list%,}" > "$dir/feed.json"
+}
+rel="$work/rel"; mkdir -p "$rel/stage" "$rel/tar/aarchx/runtime/apis"
+make_app "$rel/stage" 9.9.9 whole
+( cd "$rel/stage" && ditto -c -k --keepParent AArchX.app "$rel/AArchX.zip" )
+make_app "$rel/tar/aarchx" 9.9.9
+printf '#!/bin/sh\necho "AArchX 9.9.9"\n' > "$rel/tar/aarchx/ocerz"; chmod 755 "$rel/tar/aarchx/ocerz"
+echo new > "$rel/tar/aarchx/runtime/apis/marker"
+COPYFILE_DISABLE=1 tar -czf "$rel/aarchx-macos-arm64.tar.gz" -C "$rel/tar" aarchx
+make_feed "$rel" 9.9.9 AArchX.zip aarchx-macos-arm64.tar.gz
+leftovers() { find "$1" -maxdepth 1 -name '.aarchx-update-*' | wc -l | tr -d ' '; }
+expect "the feed names the version and the files the app can install" "9.9.9 with both files and their checksums" "$(app feed "$rel/feed.json")"
+printf '{"tag_name":"v9.9.9","draft":false,"prerelease":true,"assets":[]}\n' > "$work/pre.json"
+printf '{"tag_name":"v9.9.9; rm -rf x","draft":false,"prerelease":false,"assets":[]}\n' > "$work/odd.json"
+if ! app feed "$work/pre.json" > /dev/null && ! app feed "$work/odd.json" > /dev/null && ! app feed "$work/main.c" > /dev/null; then
+    pass "a pre-release, a version that is not digits and dots, and a file that is not a feed are not releases"
+else
+    flunk "what is not a release" "one of them was taken for one"
+fi
+
+inst="$work/inst1"; mkdir -p "$inst"; make_app "$inst" 1.0.0 whole
+said=$(app update-app "$rel/feed.json" "$inst/AArchX.app"); code=$?
+if [ "$code" = 0 ] && [ "$said" = "installed 9.9.9" ] && [ "$(app_version_of "$inst/AArchX.app")" = 9.9.9 ] &&
+   [ "$("$inst/AArchX.app/Contents/Resources/aarchx/ocerz")" = "AArchX 9.9.9" ] && codesign --verify --strict --deep "$inst/AArchX.app" 2> /dev/null &&
+   [ "$(leftovers "$inst")" = 0 ]; then
+    pass "the self-contained app replaces itself with the release's, and leaves nothing beside it"
+else
+    flunk "an update of the self-contained app" "exit $code, said '$said', version $(app_version_of "$inst/AArchX.app"), $(leftovers "$inst") folders left"
+fi
+
+refused() { # name, feed, what the refusal must say
+    local inst="$work/inst-$passed-$fail"; mkdir -p "$inst"; make_app "$inst" 1.0.0 whole
+    local said code; said=$(app update-app "$2" "$inst/AArchX.app"); code=$?
+    if [ "$code" = 1 ] && [ "$said" = "$3" ] && [ "$(app_version_of "$inst/AArchX.app")" = 1.0.0 ] && [ "$(leftovers "$inst")" = 0 ] &&
+       codesign --verify --strict --deep "$inst/AArchX.app" 2> /dev/null; then
+        pass "$1"
+    else
+        flunk "$1" "exit $code, said '$said', version $(app_version_of "$inst/AArchX.app"), $(leftovers "$inst") folders left"
+    fi
+}
+bad="$work/rel-tampered"; mkdir -p "$bad"; cp "$rel/AArchX.zip" "$bad/"; make_feed "$bad" 9.9.9 AArchX.zip
+printf 'x' >> "$bad/AArchX.zip"
+refused "a download that is not the file the checksum names is not installed" "$bad/feed.json" "AArchX.zip is not the file the release's checksum names"
+bad="$work/rel-version"; mkdir -p "$bad"; cp "$rel/AArchX.zip" "$bad/"; make_feed "$bad" 9.9.8 AArchX.zip
+refused "a download that is another version than the release says is not installed" "$bad/feed.json" "the download is not AArchX 9.9.8"
+bad="$work/rel-seal"; mkdir -p "$bad/stage"; make_app "$bad/stage" 9.9.9 whole
+printf '#!/bin/sh\necho changed\n' > "$bad/stage/AArchX.app/Contents/Resources/aarchx/ocerz"
+( cd "$bad/stage" && ditto -c -k --keepParent AArchX.app "$bad/AArchX.zip" ); make_feed "$bad" 9.9.9 AArchX.zip
+refused "a download whose signature does not verify is not installed" "$bad/feed.json" "the download's signature does not verify"
+bad="$work/rel-thin"; mkdir -p "$bad/stage"; make_app "$bad/stage" 9.9.9
+( cd "$bad/stage" && ditto -c -k --keepParent AArchX.app "$bad/AArchX.zip" ); make_feed "$bad" 9.9.9 AArchX.zip
+refused "a download without ocerz inside is not installed" "$bad/feed.json" "the download is not a whole AArchX"
+bad="$work/rel-nosum"; mkdir -p "$bad"; cp "$rel/AArchX.zip" "$bad/"; make_feed "$bad" 9.9.9 AArchX.zip
+sed -e 's/,{"name":"AArchX.zip.sha256"[^}]*}//' "$bad/feed.json" > "$bad/feed2.json"
+refused "a release without a checksum file is not installed" "$bad/feed2.json" "release 9.9.9 has no AArchX.zip with a checksum"
+
+uh="$work/userhome"; mkdir -p "$uh/.aarchx/runtime/guest32" "$uh/.aarchx/runtime/apis" "$uh/Applications"
+printf '#!/bin/sh\necho "AArchX 1.0.0"\n' > "$uh/.aarchx/ocerz"; chmod 755 "$uh/.aarchx/ocerz"
+echo fetched-once > "$uh/.aarchx/runtime/guest32/keep"; echo old > "$uh/.aarchx/runtime/apis/marker"
+make_app "$uh/Applications" 1.0.0
+said=$(app update-home "$rel/feed.json" "$uh/.aarchx" "$uh/Applications/AArchX.app"); code=$?
+if [ "$code" = 0 ] && [ "$said" = "installed 9.9.9" ] && [ "$("$uh/.aarchx/ocerz")" = "AArchX 9.9.9" ] &&
+   [ "$(cat "$uh/.aarchx/runtime/apis/marker")" = new ] && [ "$(cat "$uh/.aarchx/runtime/guest32/keep")" = fetched-once ] &&
+   [ "$(app_version_of "$uh/Applications/AArchX.app")" = 9.9.9 ] && [ ! -e "$uh/.aarchx/AArchX.app" ] && [ "$(leftovers "$uh")" = 0 ]; then
+    pass "the installer's copy is replaced as the installer would: new files, the 32-bit runtimes kept, the app in Applications new"
+else
+    flunk "an update of the installer's copy" "exit $code, said '$said', ocerz says '$("$uh/.aarchx/ocerz" 2>&1)', app $(app_version_of "$uh/Applications/AArchX.app"), $(leftovers "$uh") folders left"
+fi
+bad="$work/rel-tar"; mkdir -p "$bad"; cp "$rel/aarchx-macos-arm64.tar.gz" "$bad/"; make_feed "$bad" 9.9.8 aarchx-macos-arm64.tar.gz
+said=$(app update-home "$bad/feed.json" "$uh/.aarchx" "$uh/Applications/AArchX.app"); code=$?
+if [ "$code" = 1 ] && [ "$said" = "the download is not AArchX 9.9.8" ] && [ "$("$uh/.aarchx/ocerz")" = "AArchX 9.9.9" ] && [ "$(leftovers "$uh")" = 0 ]; then
+    pass "an archive that is another version than the release says leaves the installer's copy alone"
+else
+    flunk "a wrong archive for the installer's copy" "exit $code, said '$said'"
+fi
+
 echo "app tests: $passed passed, $fail failed; work: $work"
 [ "$fail" = 0 ]

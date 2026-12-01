@@ -111,6 +111,31 @@ How the app picks the mode:
   call.
 - It refuses an Apple silicon app, which runs without AArchX.
 
+### Updates
+
+The app asks GitHub once a day which release of AArchX is the latest, and
+offers it when it is newer. The question carries the app's version and nothing
+about you or your Mac.
+
+- The self-contained app, the one from `AArchX.dmg` or `AArchX.zip`, replaces
+  itself: it downloads the release's `AArchX.zip`, checks it against the
+  SHA-256 published with the release, checks that it is the version it offered
+  and that its signature verifies, moves it into its own place and opens again.
+- The app the one-line installer put in `~/Applications` replaces `~/.aarchx`
+  with the release's files as the installer does, keeping the 32-bit runtimes,
+  and then itself.
+- A copy installed with Homebrew is Homebrew's to change: the app shows
+  `brew upgrade --cask aarchx`.
+- Nothing is replaced while a program is running.
+
+In the **AArchX** menu, **Check for Updates…** asks now, **Look for Updates
+Every Day** turns the daily question off, and **Install Updates Without
+Asking** installs a release that is found, the next time nothing is running.
+Nothing in AArchX is signed with an identity Apple issued, so what vouches for
+an update is GitHub's TLS and the release's own checksum, no more than for a
+download made by hand. `ocerz` installed without the app does not update
+itself: run the installer again, or `brew upgrade --cask aarchx`.
+
 A Windows program runs through Wine, as `ocerz <wine> <program>`:
 - The **Windows programs** menu in the bottom bar lists the x86-64 Wine
   builds the app finds:
