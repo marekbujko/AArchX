@@ -16184,6 +16184,81 @@ EOC
     record "$name" "$reason" "a dispatch signal source sees an ignored kill of the process, as the arm64 build's does"
 }
 
+# A guest Swift runtime's classes answer the guest's lookups by name in place of the native Swift runtime's twins of
+# the same name (src/objcclass.c), and only those: the twin table holds only classes of images loaded from a guest
+# root.  An application's own class that shares the name of a system class is the duplicate natively, where
+# objc_getClass, objc_lookUpClass and NSClassFromString all answer the system's class, and it must stay so in native
+# mode.  The fixture defines its own NSConcreteNotification, a private Foundation class; the arm64 build is the oracle.
+case_native_objc_app_duplicate() {
+    local name=native_objc_app_duplicate reason="" d="$TMP/native_objc_app_duplicate" rc mode
+    rm -rf "$d"; mkdir -p "$d"
+    if [ "$X86_CLANG" -ne 1 ]; then
+        echo "SKIP $name (no x86_64 clang toolchain)"
+        return
+    fi
+    cat > "$d/dup.m" <<'EOC'
+#import <Foundation/Foundation.h>
+#import <objc/runtime.h>
+@interface NSConcreteNotification : NSObject
+- (int)applicationCopy;
+@end
+@implementation NSConcreteNotification
+- (int)applicationCopy { return 1; }
+@end
+int main(void)
+{
+    @autoreleasepool {
+        Class mine = [NSConcreteNotification class];
+        Class byName = objc_getClass("NSConcreteNotification");
+        printf("objc_getClass answers the application's class: %s\n", byName == mine ? "yes" : "no");
+        printf("objc_lookUpClass answers the application's class: %s\n",
+               objc_lookUpClass("NSConcreteNotification") == mine ? "yes" : "no");
+        printf("NSClassFromString answers the application's class: %s\n",
+               NSClassFromString(@"NSConcreteNotification") == mine ? "yes" : "no");
+        printf("the class found by name has the application's method: %s\n",
+               [byName instancesRespondToSelector:@selector(applicationCopy)] ? "yes" : "no");
+        printf("the application's own class has it: %s\n",
+               [[mine new] applicationCopy] == 1 ? "yes" : "no");
+        NSNotification *note = [NSNotification notificationWithName:@"dup" object:nil];
+        printf("a notification Foundation makes is of the application's class: %s, named %s\n",
+               object_getClass(note) == mine ? "yes" : "no", note.name.UTF8String);
+    }
+    return 0;
+}
+EOC
+    if ! clang -arch x86_64 -O1 -framework Foundation -o "$d/dup" "$d/dup.m" >"$d/cc.log" 2>&1; then
+        record "$name" "the x86_64 fixture did not compile: $(grep -m1 error "$d/cc.log" | cut -c1-160)"
+        return
+    fi
+    if ! clang -arch arm64 -O1 -framework Foundation -o "$d/dup.arm64" "$d/dup.m" >"$d/cc.arm64.log" 2>&1; then
+        record "$name" "the arm64 build did not compile, which leaves the case without its oracle: $(grep -m1 error "$d/cc.arm64.log" | cut -c1-160)"
+        return
+    fi
+    run_bounded "$d/arm64.out" "$d/arm64.err" "$d/dup.arm64"
+    rc=$?
+    if [ "$rc" != 0 ] || [ ! -s "$d/arm64.out" ]; then
+        record "$name" "the arm64 oracle exited $rc with '$(head -1 "$d/arm64.out")'"
+        return
+    fi
+    for mode in jit nojit; do
+        if [ "$mode" = jit ]; then
+            run_bounded "$d/$mode.out" "$d/$mode.err" env OCERZ_NO_CACHE_HOLDER=1 "$OCERZ" -v -native "$d/dup"
+        else
+            run_bounded "$d/$mode.out" "$d/$mode.err" env OCERZ_NO_CACHE_HOLDER=1 "$OCERZ" -v -native -no-jit "$d/dup"
+        fi
+        rc=$?
+        if [ -z "$reason" ]; then
+            reason="$(native_run_reason "$rc" "$d/$mode.out" "$d/$mode.err")"
+            if [ -n "$reason" ]; then
+                reason="$mode: $reason"
+            elif ! cmp -s "$d/$mode.out" "$d/arm64.out"; then
+                reason="$mode does not agree byte for byte with the arm64 build: $(diff "$d/arm64.out" "$d/$mode.out" | head -3 | tr '\n' ' ')"
+            fi
+        fi
+    done
+    record "$name" "$reason" "an application's class named like a system class is the duplicate, as in the arm64 build"
+}
+
 # NSDecimal's encoding is bitfields, {?=b8b4b1b1b18[8S]}, which an encoding cannot lay out in general, so Swift's
 # Decimal stopped at -[NSDecimalNumberPlaceholder initWithDecimal:].  Its header fixes the layout on both
 # architectures, one 32-bit word of bitfields and eight unsigned shorts, and the fixture prints that layout, makes
@@ -17112,6 +17187,7 @@ case_native_libpcap
 case_native_asl_log
 case_native_signal_source
 case_native_decimal
+case_native_objc_app_duplicate
 case_native_rosetta
 case_native_low_fastcall
 case_native_leaf_low

@@ -149,11 +149,12 @@
  * reached native Foundation as an NSObject with no
  * stringByReplacingOccurrencesOfString:withString:, and a guest array failed
  * NSArray's own type check.  So once objc_readClassPair has registered a guest
- * class, oc_note_twin asks the native runtime for the class of that name, and
- * when the answer is a native class it records the pair, and the pair of
- * metaclasses; the guest's objc_getClass, objc_lookUpClass,
- * objc_getRequiredClass, objc_getMetaClass and NSClassFromString then answer the
- * guest's class where the native runtime answered its twin
+ * class from an image loaded out of a guest root, oc_note_twin asks the native
+ * runtime for the class of that name, and when the answer is a native class it
+ * records the pair, and the pair of metaclasses; the guest's objc_getClass,
+ * objc_lookUpClass, objc_getRequiredClass, objc_getMetaClass and
+ * NSClassFromString then answer the guest's class where the native runtime
+ * answered its twin
  * (ocerz_objcbridge_guest_twin, src/objcbridge.c).  The name was just
  * registered, so the lookup cannot miss and never reaches the guest's getClass
  * hook while the definitions' lock is held, and the table has a lock of its
@@ -163,10 +164,15 @@
  * bridging predates that call, and on a Mac other Swift code in the process
  * has always made it first.  So the +load runners call it once, as guest code,
  * as soon as the guest libswiftCore is loaded and the +load methods have run,
- * before any initializer.  The "implemented in both" lines still print: renaming either
- * copy would change what class_getName answers.  What they warn of is now
- * left only where native code looks one of these classes up by name and is
- * handed a guest object of it, which does not match.
+ * before any initializer.  Only a guest root's images get twins, because only
+ * they stand in for system libraries.  An application's own class that shares
+ * a system class's name is the duplicate natively: a native arm64 program
+ * defining its own NSConcreteNotification gets Foundation's from
+ * objc_getClass, objc_lookUpClass and NSClassFromString, and so does the
+ * guest.  The "implemented in both" lines still print: renaming either copy
+ * would change what class_getName answers.  What they warn of is now left
+ * only where native code looks one of these classes up by name and is handed
+ * a guest object of it, which does not match.
  *
  * The last difference is the end of an object's life.  Both runtimes keep a
  * Swift object's reference count in the same 64-bit header word, and the
@@ -1189,7 +1195,7 @@ static void oc_record(uint64_t addr, uint64_t meta, uint64_t load, const char *n
 static void oc_note_twin(uint64_t addr, uint64_t meta, uint64_t ro)
 {
     const char *name = ro ? oc_str(oc_word(ro + 24)) : NULL;
-    if (!name || !*name)
+    if (!name || !*name || !ocerz_dyld_guest_root_containing(addr))
         return;
     void *cls = ocerz_g2h(addr);
     void *named = ((void *(*)(const char *))oc_need(&g_oc_objc_lookUpClass))(name);

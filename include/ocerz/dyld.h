@@ -77,6 +77,7 @@ int ocerz_canon_dylib_path(const char *path, char *out, size_t outsz);
 void ocerz_dyld_dump_images(void);
 const char *ocerz_dyld_name_for_addr(uint64_t addr, uint64_t *base_out);
 const char *ocerz_dyld_path_containing(uint64_t addr);   /* the guest image file whose segments hold addr */
+int ocerz_dyld_guest_root_containing(uint64_t addr);     /* whether that image came from a guest root */
 const char *ocerz_dyld_main_path(void);
 void ocerz_dyld_set_main_path(const char *path);
 uint64_t ocerz_dyld_resolve_guest_sym(const char *name);

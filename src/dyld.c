@@ -779,6 +779,7 @@ typedef struct DynImage {
     int links_cf;
     int is_virtual;
     int local;
+    int guest_root;              /* loaded from a guest root in place of a system library */
     uint32_t seq;
     uint64_t map_base;
     uint64_t map_size;
@@ -1040,6 +1041,16 @@ static int dimg_segments_overlap(const DynImage *d, uint64_t lo, uint64_t hi, in
 /* The file of the guest image whose segments hold addr, or NULL.  It answers class_getImageName for a guest class
  * (src/objcclass.c), so it is the path the image was loaded from, never an install name such as
  * @executable_path/..., which NSBundle cannot turn into a bundle. */
+int ocerz_dyld_guest_root_containing(uint64_t addr)
+{
+    for (int i = 0; i < g_dimgs_n; i++) {
+        const DynImage *d = &g_dimgs[i];
+        if (!d->is_virtual && dimg_segments_overlap(d, addr, addr + 1, 0))
+            return d->guest_root;
+    }
+    return 0;
+}
+
 const char *ocerz_dyld_path_containing(uint64_t addr)
 {
     for (int i = 0; i < g_dimgs_n; i++) {
@@ -4715,6 +4726,7 @@ static DynImage *load_disk_dylib(OcerzCache *cache, const char *install_name, Dy
     snprintf(d->install_name, sizeof d->install_name, "%s", install_name);
     d->file_dev = fdev;
     d->file_ino = fino;
+    d->guest_root = guest_override;
     dimg_record_id(d);
     dimg_index(d);
 
