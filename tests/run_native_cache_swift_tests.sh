@@ -19,6 +19,14 @@
 # were made; and without the variable the same program must still be refused
 # with exit 71, so the variable is what makes it run.
 #
+# native_cache_foundation_bridge bridges an array, an error, strings in three
+# encodings, a notification and a URL through Foundation.  Apple's Swift
+# runtime links CoreFoundation and Foundation lazily, so the first bridged
+# string calls _dyld_lazy_load, and it and Foundation's Swift half call
+# private CoreFoundation functions no header declares (__CFStringIsCF,
+# _NSIsNSString, _CFStringCreateTaggedPointerString and others,
+# tools/sdkgen/overrides); the run must say the lazy load set its pointers.
+#
 # native_swift and native_swift_release, the guest runtime's own fixtures, run
 # here on Apple's runtime instead: the language, and the end of an object's life
 # with the last release coming from a natively drained pool.
@@ -54,7 +62,7 @@ if ! command -v swiftc > /dev/null; then
     exit 0
 fi
 work=$(mktemp -d /tmp/ocerz-native-cache-swift.XXXXXX)
-tests="native_cache_cryptokit native_swift native_swift_release"
+tests="native_cache_cryptokit native_cache_foundation_bridge native_swift native_swift_release"
 for test in $tests; do
     for arch in x86_64 arm64; do
         if ! swiftc -module-name "$test" -target "$arch-apple-macos13" -O "tests/dynamic/$test.swift" \
@@ -89,6 +97,10 @@ for engine in jit interpreter; do
             grep -q 'dynamic: /System/Library/Frameworks/CryptoKit.framework/Versions/A/CryptoKit comes from the x86_64 cache' \
                 "$work/$test.$engine.err"
             grep -q 'dynamic: /usr/lib/system/libcorecrypto.dylib comes from the x86_64 cache' "$work/$test.$engine.err"
+        fi
+        if [ "$test" = native_cache_foundation_bridge ]; then
+            grep -q 'dynamic: /System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation loaded lazily for /usr/lib/swift/libswiftCore.dylib, 4 of 4 pointers set' \
+                "$work/$test.$engine.err"
         fi
         grep -Eq 'BRIDGESTAT.*crossings=[1-9][0-9]*' "$work/$test.$engine.err"
         echo "PASS native cache Swift $test $engine"

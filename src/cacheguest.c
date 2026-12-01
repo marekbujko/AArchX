@@ -108,6 +108,10 @@
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
 
+#ifndef LC_LAZY_LOAD_DYLIB_INFO
+#define LC_LAZY_LOAD_DYLIB_INFO 0x3A
+#endif
+
 #define CG_STEM "dyld_shared_cache_x86_64"
 #define CG_FILES_MAX 16
 #define CG_MAPS_MAX (CG_FILES_MAX * 8)
@@ -1059,6 +1063,18 @@ uint8_t *ocerz_cacheguest_slice(int image, size_t *len_out)
             cg_wr32(lc + 12, nsyms);
             cg_wr32(lc + 16, (uint32_t)str_at);
             cg_wr32(lc + 20, (uint32_t)(b.n - str_at));
+        } else if (cmd == LC_LAZY_LOAD_DYLIB_INFO) {
+            /* the record of a library the image links lazily, which _dyld_lazy_load reads (src/dyld.c) */
+            uint32_t doff = cg_rd32(b.p + off + 8), dsize = cg_rd32(b.p + off + 12);
+            const uint8_t *data = dsize ? cg_view(le_vmaddr + (doff - le_fileoff), dsize) : NULL;
+            size_t at = b.n;
+            if (data && cg_put(&b, data, dsize) == 0)
+                cg_align(&b);
+            else
+                dsize = 0;
+            uint8_t *lc = b.p + off;
+            cg_wr32(lc + 8, dsize ? (uint32_t)at : 0);
+            cg_wr32(lc + 12, dsize);
         } else if (cmd == LC_DYSYMTAB) {
             uint8_t *lc = b.p + off;
             memset(lc + 32, 0, csize > 32 ? csize - 32 : 0);

@@ -119,6 +119,8 @@ int ocerz_dyld_native_objc_load_func(struct OcerzVM *vm, uint64_t func, uint64_t
    _dyld_lookup_section_info hands back to ocerz_dyld_section_by_kind */
 int ocerz_dyld_native_objc_load_func2(struct OcerzVM *vm, uint64_t func, uint64_t stack_top);
 uint64_t ocerz_dyld_section_by_kind(uint64_t mh, uint64_t kind, uint64_t *size);
+int ocerz_dyld_native_lazy_load(struct OcerzVM *vm, uint64_t flag, uint64_t mh, uint64_t caller,
+                                uint64_t stack_top);   /* 0 when no record of a cache image has that flag */
 int ocerz_dyld_native_remove_image_func(uint64_t func);
 int ocerz_dyld_is_memory_immutable(uint64_t addr, uint64_t len);
 int ocerz_dyld_native_names_library(const char *path);

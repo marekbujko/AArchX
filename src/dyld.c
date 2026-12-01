@@ -780,7 +780,7 @@ typedef struct DynImage {
     int links_cf;
     int is_virtual;
     int local;
-    int guest_root;              /* loaded from a guest root in place of a system library */
+    int guest_root;              /* loaded from a guest root or the x86_64 cache in place of a system library */
     uint32_t seq;
     uint64_t map_base;
     uint64_t map_size;
@@ -4682,6 +4682,7 @@ static DynImage *load_cache_image(OcerzCache *cache, int ci, const char *install
     d->slice = buf;
     d->owned_buf = buf;
     d->cache_image = ci + 1;
+    d->guest_root = 1;
     d->is_pie = 1;
     d->slide = ocerz_cacheguest_slide();
     d->load_base = ocerz_cacheguest_header(ci);
@@ -7499,6 +7500,113 @@ uint64_t ocerz_dyld_native_dlopen(struct OcerzVM *vm, const char *path, int mode
     if (log)
         fprintf(stderr, "ocerz: DLOPEN \"%s\" -> %#llx\n", path ? path : "(null)", (unsigned long long)h);
     return h;
+}
+
+#ifndef LC_LAZY_LOAD_DYLIB_INFO
+#define LC_LAZY_LOAD_DYLIB_INFO 0x3A
+#endif
+
+/* The record of the library an image links lazily whose flag is at `flag`: an LC_LAZY_LOAD_DYLIB_INFO's data in
+   the image's file, which starts with the offset of the library's path, the flag's and the pointer table's
+   offsets from the header, the count of symbols and the offset of their name offsets. */
+static const uint8_t *lazy_load_record(const DynImage *d, uint64_t flag, uint32_t *size)
+{
+    const uint8_t *mh = d->slice;
+    const uint8_t *lc = mh + sizeof(struct mach_header_64);
+    uint64_t le_off = 0, le_size = 0;
+    for (uint32_t i = 0; i < rd32(mh + 16); i++, lc += rd32(lc + 4))
+        if (rd32(lc) == LC_SEGMENT_64 && strncmp((const char *)lc + 8, "__LINKEDIT", 16) == 0) {
+            le_off = rd64(lc + 40);
+            le_size = rd64(lc + 48);
+        }
+    lc = mh + sizeof(struct mach_header_64);
+    for (uint32_t i = 0; i < rd32(mh + 16); i++, lc += rd32(lc + 4)) {
+        if (rd32(lc) != LC_LAZY_LOAD_DYLIB_INFO || rd32(lc + 4) < 16)
+            continue;
+        uint64_t off = rd32(lc + 8), n = rd32(lc + 12);
+        if (n < 24 || off < le_off || off - le_off > le_size || n > le_size - (off - le_off))
+            continue;
+        const uint8_t *info = mh + off;
+        uint64_t count = rd32(info + 16), names = rd32(info + 20);
+        if (d->load_base + rd32(info + 4) != flag || rd32(info) >= n || names > n || count > (n - names) / 4 ||
+            !memchr(info + rd32(info), '\0', n - rd32(info)))
+            continue;
+        *size = (uint32_t)n;
+        return info;
+    }
+    return NULL;
+}
+
+/*
+ * _dyld_lazy_load(flag, mh), the call a linker for macOS 27 emits ahead of the first use of a library an image
+ * links lazily.  The library is loaded as dlopen loads it, each pointer of the record's table is set to the
+ * answer for its symbol, the table holding them in the symbols' order, and the flag becomes 1, which is what
+ * the emitted code tests before it calls again.  Only an image of the x86_64 cache is answered.  There the
+ * table is a row of plain pointers, which the cache's builder bound to its own copy of the library, and native
+ * mode has not mapped that copy when it answers the library itself: Apple's Swift runtime reaches
+ * CoreFoundation's string hashing and Foundation's error bridging this way.  In a file from disk the table is
+ * a fixup chain, which is not read yet, so 0 is returned for it as for a flag no record has, and the caller
+ * stops by name.
+ */
+int ocerz_dyld_native_lazy_load(struct OcerzVM *vm, uint64_t flag, uint64_t mh, uint64_t caller, uint64_t stack_top)
+{
+    if (!flag || !mh)
+        return 0;
+    if (ocerz_ld(flag, 4) != 0)
+        return 1;
+    pthread_mutex_lock(&g_load_lock);
+    DynImage *d = NULL;
+    for (int i = 0; i < g_dimgs_n && !d; i++)
+        if (g_dimgs[i].load_base == mh && g_dimgs[i].cache_image && !g_dimgs[i].is_virtual)
+            d = &g_dimgs[i];
+    uint32_t size = 0;
+    const uint8_t *info = d ? lazy_load_record(d, flag, &size) : NULL;
+    pthread_mutex_unlock(&g_load_lock);
+    if (!info)
+        return 0;
+    const char *path = (const char *)info + rd32(info);
+    int weak = rd16(info + 8) & 1;
+    uint64_t handle = ocerz_dyld_native_dlopen(vm, path, 0x100, caller, stack_top);
+    if (vm->exited)
+        return 1;
+    if (!handle) {
+        if (!weak)
+            fprintf(stderr, "ocerz: native: %s, which %s links lazily, could not be loaded\n", path, d->path);
+        return 1;
+    }
+    pthread_mutex_lock(&g_load_lock);
+    DynImage *dep = dimg_find_by_install_name(path);
+    if (!dep)
+        dep = dimg_find_by_path(path);
+    uint64_t table = mh + rd32(info + 12);
+    uint32_t count = rd32(info + 16), bound = 0;
+    for (uint32_t k = 0; dep && k < count; k++) {
+        uint32_t at = rd32(info + rd32(info + 20) + 4 * k);
+        if (at >= size || !memchr(info + at, '\0', size - at))
+            continue;
+        const char *name = (const char *)info + at;
+        int found = 0;
+        uint64_t value = 0;
+        if (dep->is_virtual && is_swift_name(name)) {
+            DynImage *half = cacheguest_half(g_run_cache, dep);
+            if (half)
+                value = ocerz_image_self_resolve_ex(half, name, &found);
+        }
+        if (!found) {
+            native_guest_runtime_for(g_run_cache, d, dep, name);
+            value = ocerz_image_self_resolve_ex(dep, name, &found);
+        }
+        if (!found) {
+            OCERZ_LOG("dynamic: %s of %s, which %s links lazily, has no answer\n", name, path, d->path);
+            continue;
+        }
+        wr64((uint8_t *)ocerz_g2h(table + 8 * (uint64_t)k), value);
+        bound++;
+    }
+    pthread_mutex_unlock(&g_load_lock);
+    OCERZ_LOG("dynamic: %s loaded lazily for %s, %u of %u pointers set\n", path, d->path, bound, count);
+    ocerz_st(flag, 4, 1);
+    return 1;
 }
 
 int ocerz_dyld_native_dlopen_preflight(const char *path, uint64_t caller)

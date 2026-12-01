@@ -851,6 +851,12 @@ special __dyld_is_memory_immutable dyld_is_memory_immutable
 special _dyld_shared_cache_some_image_overridden dyld_cache_some_image_overridden
 special __dyld_shared_cache_contains_path dyld_cache_contains_path
 special __dyld_lookup_section_info dyld_lookup_section_info
+# _dyld_lazy_load(flag, mh) is the call a linker for macOS 27 emits before the
+# first use of a library an image links lazily.  Apple's Swift runtime in the
+# x86_64 cache links CoreFoundation, Foundation and libswiftObjectiveC that
+# way, so it is special: the library is loaded and the pointers the image's
+# LC_LAZY_LOAD_DYLIB_INFO lists are set (src/dyld.c).
+special __dyld_lazy_load dyld_lazy_load
 # Apple's own Swift runtime, the x86_64 cache's (src/cacheguest.c), asks dyld
 # about the Swift optimizations of the cache it was built into: which version
 # of precomputed protocol conformances it has, under which alone the runtime
@@ -1119,6 +1125,27 @@ fn _csops csops i(iupL)
 library /System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation
 fn __CFCopySupplementalVersionDictionary _CFCopySupplementalVersionDictionary p()
 fn _NSGetSizeAndAlignment NSGetSizeAndAlignment p(ppp)
+# Private functions Apple's own Swift code calls and no header declares: the
+# Swift runtime of the x86_64 cache and Foundation's Swift half reach them
+# (src/cacheguest.c).  Each was first called from an arm64 program to see what
+# it takes and answers.  _NSIsNSString takes one object,
+# _foundation_swift_nsurl_feature_enabled nothing, and
+# _CFNotificationCenterInitializeDependentNotificationIfNecessary a
+# notification's name.  _CFStringCreateTaggedPointerString makes an arm64
+# tagged pointer of a short ASCII string and answers NULL for one that does
+# not fit, on which the Swift runtime makes a string object instead; here it
+# answers NULL always, because x86_64 Swift code looks for a tagged pointer's
+# tag in another bit.  __CFStringIsCF takes a string and four places to
+# write to, and answers whether the string is CoreFoundation's own.  The
+# fourth place always gets a byte saying whether it is a constant string; for
+# CoreFoundation's own the first gets a byte saying whether it is mutable, the
+# second its length as eight bytes, and the third a byte saying whether its
+# storage is eight bits a character.
+fn __NSIsNSString _NSIsNSString B(p)
+fn __foundation_swift_nsurl_feature_enabled _foundation_swift_nsurl_feature_enabled B()
+fn __CFNotificationCenterInitializeDependentNotificationIfNecessary _CFNotificationCenterInitializeDependentNotificationIfNecessary v(p)
+special __CFStringCreateTaggedPointerString nothing
+fn ___CFStringIsCF __CFStringIsCF B(ppppp)
 
 data ___CFConstantStringClassReference __CFConstantStringClassReference
 special _CFStringCreateWithFormat CFStringCreateWithFormat

@@ -3442,6 +3442,19 @@ static int br_dyld_lookup_section_info(struct OcerzVM *vm, OcerzCPU *cpu)
     return br_answer(vm, cpu, addr);
 }
 
+/* _dyld_lazy_load(flag, mh) loads the library an image of the x86_64 cache links lazily and sets the pointers its
+   record lists (src/dyld.c); for any other caller there is nothing to read the pointers' table with yet */
+static int br_dyld_lazy_load(struct OcerzVM *vm, OcerzCPU *cpu)
+{
+    uint64_t flag = cpu->gpr[OCERZ_RDI], mh = cpu->gpr[OCERZ_RSI];
+    if (!ocerz_dyld_native_lazy_load(vm, flag, mh, br_caller(cpu), br_stack_below(cpu))) {
+        fprintf(stderr, "ocerz: bridge: _dyld_lazy_load(%#llx, %#llx): a library linked lazily by an image outside the"
+                        " x86_64 cache is not loaded yet\n", (unsigned long long)flag, (unsigned long long)mh);
+        exit(OCERZ_BRIDGE_UNIMPL_EXIT);
+    }
+    return br_answer(vm, cpu, 0);
+}
+
 static int br_dyld_register_remove_image(struct OcerzVM *vm, OcerzCPU *cpu)
 {
     ocerz_dyld_native_remove_image_func(cpu->gpr[OCERZ_RDI]);
@@ -3806,6 +3819,7 @@ static const BrHandler g_br_handlers[] = {
     { "objc_addLoadImageFunc",      br_objc_add_load_image_func },
     { "objc_addLoadImageFunc2",     br_objc_add_load_image_func2 },
     { "dyld_lookup_section_info",   br_dyld_lookup_section_info },
+    { "dyld_lazy_load",             br_dyld_lazy_load },
     { "dyld_shared_cache_range",    br_dyld_shared_cache_range },
     { "cpu_capabilities",           br_cpu_capabilities },
     { "objc_setHook_getClass",      ocerz_objc_setHook_getClass },
