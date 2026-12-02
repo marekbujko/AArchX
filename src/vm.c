@@ -817,11 +817,18 @@ static void guestprof_start(OcerzVM *vm)
  * thread costs more than the samples), and only a thread that used a
  * fiftieth of a core since then is stopped for the few microseconds a
  * thread_get_state takes.  A sample is not free: the kernel takes the thread
- * off its core to read it, which costs that thread about 100 microseconds, 5%
- * of a kernel that ran half a second with a sample every 2 ms.  So the pace
+ * off its core to read it, which cost that thread about 100 microseconds when
+ * the thread was suspended for it, 5% of a kernel that ran half a second with
+ * a sample every 2 ms; read without the suspension a sample every 500
+ * microseconds costs the kernels nothing measurable.  The faster the samples,
+ * the sooner a program with many warm functions has them laid out: every
+ * 500 microseconds instead of 2 ms, a call tree of 8,191 functions ran 9% faster
+ * over 40 million rounds and a benchmark of 8,191 functions linked as Wine's
+ * loader 2.7% faster after 30 seconds, with half again as many functions laid
+ * out by then.  So the pace
  * follows what the samples find, TIER_WINDOW of them at a time: an eighth or
  * more in first-tier code that can be laid out, every TIER_USEC; some, eight
- * times slower; none, thirty-two times, which is fifteen samples a second.
+ * times slower; none, thirty-two times, which is sixty samples a second.
  * A thread found outside translated
  * code eight times running, a renderer in the host's own libraries, is looked
  * at one round in sixteen.  And while no thread is busy at all it only asks
@@ -834,7 +841,7 @@ static void guestprof_start(OcerzVM *vm)
  * has translated TIER_FORK_BLOCKS blocks of its own (ocerz_vm_tier_forked),
  * which a child that only goes on to exec does not.
  */
-#define TIER_USEC 2000
+#define TIER_USEC 500
 #define TIER_SCAN 64
 #define TIER_PCS 8
 #define TIER_WINDOW 16
