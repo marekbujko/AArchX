@@ -2028,6 +2028,17 @@ export OCERZ_NO_IND_WIDE=1
 run_golden_case dind_many_nowide tests/dynamic/ind_many.c tests/dynamic/ind_many.out
 unset OCERZ_NO_IND_WIDE
 run_low_golden_case dind_many_low tests/dynamic/ind_many.c tests/dynamic/ind_many.out
+# calls through a slot below 12 GB, whose guard folds into the constant address (emit_branch_target, g_ea_target)
+run_low_golden_case dslot_call_low tests/dynamic/slot_call.c tests/dynamic/slot_call.out
+if [ -x "$TMP/dslot_call_low/dslot_call_low" ]; then
+    run_bounded "$TMP/dslot_call_low.native.out" "$TMP/dslot_call_low.native.err" "$OCERZ" -native "$TMP/dslot_call_low/dslot_call_low"
+    got_code=$?
+    if [ "$got_code" = 0 ] && cmp -s "$TMP/dslot_call_low.native.out" tests/dynamic/slot_call.out; then
+        echo "PASS dslot_call_low-native"; pass=$((pass+1))
+    else
+        echo "FAIL dslot_call_low-native (exit=$got_code)"; fail=$((fail+1))
+    fi
+fi
 kept=$(env OCERZ_TCACHE=off "$OCERZ" -v "$TMP/dind_many" 2>&1 >/dev/null | grep -c 'jit: the slow path of an indirect \(call\|jump\) is kept at ')
 kept_off=$(env OCERZ_TCACHE=off OCERZ_NO_IND_SHARE=1 "$OCERZ" -v "$TMP/dind_many" 2>&1 >/dev/null | grep -c 'jit: the slow path of an indirect ')
 if [ "$kept" -ge 2 ] && [ "$kept_off" -eq 0 ]; then
@@ -2102,6 +2113,7 @@ tier_rerun "$TMP/dslot_call" tests/dynamic/slot_call.out
 tier_rerun "$TMP/dlea_wide" tests/dynamic/lea_wide.out
 tier_rerun "$TMP/depi_fold" tests/dynamic/epi_fold.out
 tier_rerun "$TMP/dind_many_low/dind_many_low" tests/dynamic/ind_many.out
+tier_rerun "$TMP/dslot_call_low/dslot_call_low" tests/dynamic/slot_call.out
 tier_rerun "$TMP/drep_string" tests/dynamic/rep_string.out
 tier_rerun "$TMP/drep_string_low/drep_string_low" tests/dynamic/rep_string.out
 tier_rerun "$TMP/dnzcv_regen_fault" tests/dynamic/nzcv_regen_fault.out

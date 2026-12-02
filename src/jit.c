@@ -2183,6 +2183,8 @@ static uint32_t stop_retarget(uint32_t insn, const uint32_t *site,
 }
 static int g_mem_hoist_greg = -1;
 static int g_ea_lowhoisted, g_ea_lowhoisted_reg;
+/* set while emit_branch_target forms and guards a call's target operand, whose stack push never reads the constant */
+static int g_ea_target;
 static int g_mem_hoist_aux_disp;
 static int g_mem_hoist_aux_index = -1;
 static int g_mem_hoist_aux_scale;
@@ -5387,7 +5389,7 @@ static int emit_mem_ea(A64Buf *b, const X86Insn *insn, const X86Operand *op, int
          * guard's orr is folded into the mov, and the guard takes it as translated.
          */
         if (g_ea_is_const && ocerz_low_base && fold == 0 && ga < OCERZ_LOW_LIMIT && low_guard_fast_ok() &&
-            !insn_stack_implicit(insn) && !ENV_ON("OCERZ_NO_RIP_LOWFOLD")) {
+            (!insn_stack_implicit(insn) || g_ea_target) && !ENV_ON("OCERZ_NO_RIP_LOWFOLD")) {
             emit_const_lit(b, addr_reg, ga | ocerz_low_base);
             g_ea_lowhoisted = 1;
             g_ea_lowhoisted_reg = addr_reg;
@@ -5924,7 +5926,7 @@ static uint32_t *emit_commpage_guard(A64Buf *b, const X86Insn *insn,
      * stack implicitly, whose slot would take the constant's answer.
      */
     if (g_ea_is_const && ocerz_low_base && ea_fold() == 0 && low_guard_fast_ok() && insn &&
-        !insn_stack_implicit(insn)) {
+        (!insn_stack_implicit(insn) || g_ea_target)) {
         uint64_t ga = g_ea_const;
         g_ea_is_const = 0;
         if (ga < OCERZ_LOW_LIMIT) {
@@ -20575,9 +20577,16 @@ static int emit_branch_target(A64Buf *b, const X86Insn *insn, const X86Operand *
             return 0;
         if (emit_plain_mem_fast(b, insn, o, 8, JT1, 0, 0))
             return 1;
-        if (!emit_mem_ea(b, insn, o, JTA))
+        /* A call's target operand is formed and guarded here, before its return address is pushed, so a constant
+           address (call [rip+slot], a Windows import) takes the constant's guard as any other operand does: none
+           above 12 GB, an orr folded into the address below it.  OCERZ_NO_CALL_SLOT_FOLD=1 guards it at run time. */
+        g_ea_target = insn->op == OCERZ_OP_CALL && !ENV_ON("OCERZ_NO_CALL_SLOT_FOLD");
+        if (!emit_mem_ea(b, insn, o, JTA)) {
+            g_ea_target = 0;
             return 0;
+        }
         uint32_t *skip = emit_commpage_guard(b, insn, JTA, exit_sites, n_exits);
+        g_ea_target = 0;
         emit_add_const(b, JTA, ocerz_guest_base - ea_fold());
         emit_guest_load_ordered(b, 8, JT1, JTA, JTU);
         patch_guard_skip(skip, a64_label(b));
