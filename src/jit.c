@@ -3059,19 +3059,68 @@ static void fpb_site_emit(A64Buf *b, int end, int va, int vb, int dbl);
 static int unsafe_nocheckbr(void);
 static int fpb_det_here(int idx);
 extern uint64_t ocerz_jit_retire_count;
+static int slot_read_now(const X86Operand *o, uint64_t *out);
+/*
+ * The guest function a jmp or call through a rip-relative slot reaches, when
+ * the slot holds one now: a jump or call through it chains straight there
+ * after a comparison.  In native mode a slot may hold one of the host's own
+ * functions, so there it counts only when the guest has run that address
+ * already and the JIT has a block for it, which a host function never has.
+ * Native mode took no slot at all before.
+ */
+static int slot_guest_target(const X86Operand *o, uint64_t *out)
+{
+    if (ocerz_mode != OCERZ_MODE_NATIVE)
+        return slot_read_now(o, out);
+    if (!slot_read_now(o, out) || !g_xlat_jit)
+        return 0;
+    JitBlock *t = cache_lookup(g_xlat_jit, *out, g_xlat_mode32);
+    return t && t->code;
+}
+/*
+ * Where a jmp through a rip-relative slot goes, for judging the flags the
+ * block before it leaves: 1 with the target when that is guest memory, whose
+ * code is read as cache mode reads it (xlive_decode_entry_d decodes under its
+ * own fault recovery, so code not yet run is read as safely as code that has
+ * been); 2 when, in native mode, the slot holds one of the host's own
+ * functions, which take no flags and leave them undefined under the C calling
+ * convention, so they are dead, and so does the bridge's trap a synthesized
+ * library's stub jumps through (emit_bridge_fastcall reads the same slot);
+ * 0 when the slot cannot be read.  Native mode
+ * used to judge such a block's flags live until the function behind the stub
+ * had run once, and a dec before a call to an import nobody had called yet
+ * kept its carry through a C call.
+ */
+static int slot_flow_target(const X86Operand *o, uint64_t *out)
+{
+    if (ocerz_mode == OCERZ_MODE_NATIVE && o->kind == OCERZ_OPK_MEM && o->riprel && o->size == 8 &&
+        !ENV_ON("OCERZ_NO_SLOT_CHAIN")) {
+        uint64_t v = 0;
+        mach_vm_size_t got = 0;
+        if (mach_vm_read_overwrite(mach_task_self(), (mach_vm_address_t)(uintptr_t)ocerz_g2h((uint64_t)o->disp),
+                                   sizeof v, (mach_vm_address_t)(uintptr_t)&v, &got) == KERN_SUCCESS &&
+            got == sizeof v && v == OCERZ_DYLDAPI_LO + OCERZ_BRIDGE_OFF) {
+            *out = v;
+            return 2;
+        }
+    }
+    if (!slot_read_now(o, out))
+        return 0;
+    if (ocerz_mode != OCERZ_MODE_NATIVE)
+        return 1;
+    return ocerz_host_in_guest_reservation(ocerz_g2h(*out)) ? 1 : 2;
+}
 /*
  * What a rip-relative 8-byte slot holds while the block is translated, or
  * false when the slot or what it points to cannot be read, or it holds no
  * canonical address.  The kernel copies both, so an unreadable one is an
  * error rather than a fault: the translator is inside the arena's writable
  * window here, and a fault taken and longjmp'd out of would leave this
- * thread's JIT pages read-only.  Not in native mode, whose slots may hold the
- * host's own functions.
+ * thread's JIT pages read-only.
  */
-static int slot_value_now(const X86Operand *o, uint64_t *out)
+static int slot_read_now(const X86Operand *o, uint64_t *out)
 {
-    if (o->kind != OCERZ_OPK_MEM || !o->riprel || o->size != 8 || ocerz_mode == OCERZ_MODE_NATIVE ||
-        ENV_ON("OCERZ_NO_SLOT_CHAIN"))
+    if (o->kind != OCERZ_OPK_MEM || !o->riprel || o->size != 8 || ENV_ON("OCERZ_NO_SLOT_CHAIN"))
         return 0;
     uint64_t v = 0;
     uint8_t probe;
@@ -3282,6 +3331,7 @@ static uint64_t xlive_decode_entry_d(uint64_t rip, int depth)
     if (depth < maxd && is_terminator(insns[n - 1].op)) {
         const X86Insn *t = &insns[n - 1];
         uint64_t slot_to;
+        int slot_kind;
         int to_self = !no_self && (t->op == OCERZ_OP_JMP || t->op == OCERZ_OP_JCC) &&
                       t->ops[0].kind == OCERZ_OPK_IMM && t->ops[0].imm == rip;
         if (to_self) {
@@ -3289,8 +3339,8 @@ static uint64_t xlive_decode_entry_d(uint64_t rip, int depth)
             live = t->op == OCERZ_OP_JCC ? xlive_succ_live_d(g_xlat_jit, t->rip + t->len, depth + 1) : 0;
         } else if ((t->op == OCERZ_OP_JMP || t->op == OCERZ_OP_CALL) && t->ops[0].kind == OCERZ_OPK_IMM)
             live = xlive_succ_live_d(g_xlat_jit, t->ops[0].imm, depth + 1);
-        else if (t->op == OCERZ_OP_JMP && !t->mode32 && slot_value_now(&t->ops[0], &slot_to))
-            live = xlive_succ_live_d(g_xlat_jit, slot_to, depth + 1);
+        else if (t->op == OCERZ_OP_JMP && !t->mode32 && (slot_kind = slot_flow_target(&t->ops[0], &slot_to)))
+            live = slot_kind == 2 ? 0 : xlive_succ_live_d(g_xlat_jit, slot_to, depth + 1);
         else if (jmp_reg_flags_dead(insns, n))
             live = 0;
         else if (xlive_icall_dead(t))
@@ -20164,6 +20214,11 @@ static void emit_psc_col(A64Buf *b, int rd, int rs, int call)
 
 static uint32_t **g_ind_call_cont;
 static uint32_t *g_ind_call_tocont;
+/* Set by an indirect call before its tail: in a split block the code the call returns to is then chained to right
+   after the blr, so the return lands on it, and the lookup's miss path goes cold (g_ind_call_pbret is that chain's
+   patch site, and the tail leaves g_ind_call_tocont NULL). */
+static uint64_t g_ind_call_ret_rip;
+static uint32_t *g_ind_call_pbret;
 /*
  * ---- the slow path of an indirect transfer, shared ----
  * A ret, an indirect jmp and an indirect call each look their target up in the site's own cache first, a dozen
@@ -20262,7 +20317,13 @@ static void emit_indirect_tail(A64Buf *b, uint32_t **epi_sites, int *n_epi)
             to_blr = a64_label(b);
             a64_blr(b, JT0);
             *g_ind_call_cont = a64_label(b);
-            g_ind_call_tocont = a64_label(b); a64_b(b, 0);
+            if (g_ind_call_ret_rip && g_split_hot && !ENV_ON("OCERZ_NO_IND_RET_SEAM")) {
+                g_ind_call_pbret = emit_body_chain_tail(b, g_ind_call_ret_rip, 0, epi_sites, n_epi);
+                g_ind_call_tocont = NULL;
+                split_go_cold(b);
+            } else {
+                g_ind_call_tocont = a64_label(b); a64_b(b, 0);
+            }
         } else {
             a64_br(b, JT0);
         }
@@ -20587,7 +20648,7 @@ static int emit_indirect_jmp(A64Buf *b, const X86Insn *insn, uint32_t **exit_sit
     if (!emit_branch_target(b, insn, &insn->ops[0], exit_sites, n_exits))
         return 0;
     uint64_t slot_to;
-    if (!g_no_chain && g_ind_treg == JT1 && slot_value_now(&insn->ops[0], &slot_to)) {
+    if (!g_no_chain && g_ind_treg == JT1 && slot_guest_target(&insn->ops[0], &slot_to)) {
         emit_const_lit(b, JT2, slot_to);
         a64_eor_reg(b, 1, JT2, JT2, JT1, 0);
         uint32_t *moved = a64_label(b); a64_cbnz(b, 1, JT2, 0);
@@ -21238,6 +21299,87 @@ static int emit_bridge_fastcall32_body(A64Buf *b, const X86Insn *insns, int i,
     return 1;
 }
 
+/*
+ * A call through a rip-relative slot - a Windows import, call [__imp_x] - goes
+ * where the slot pointed when the block was translated nearly every time, as a
+ * jump through one does (emit_indirect_jmp).  The target it loads is compared
+ * with that value, and when they agree the call is the direct one emit_call_ret
+ * makes: the shadow pair, the push, a bl the callee's body is chained to, and
+ * the return landing on the word after it.  Only a slot that has moved since
+ * pays for the per-site cache and hash probe, in the cold part of a split
+ * block, and returns to the same continuation.  It was 22 instructions with a
+ * blr before, and the return landed on a branch to the code after the probe.
+ * The comparison leaves the flags alone.  OCERZ_NO_SLOT_CALL=1 turns it off.
+ */
+static int emit_slot_call(A64Buf *b, const X86Insn *insn, uint64_t retaddr, uint32_t **epi_sites, int *n_epi)
+{
+    uint64_t to;
+    if (ENV_ON("OCERZ_NO_SLOT_CALL") || !host_ras_enabled() || g_ind_treg != JT1 ||
+        !slot_guest_target(&insn->ops[0], &to))
+        return 0;
+    int hs = pin_hreg(pin_slot(OCERZ_RSP));
+    emit_const_lit(b, JT2, to);
+    a64_eor_reg(b, 1, JT2, JT2, JT1, 0);
+    uint32_t *moved = a64_label(b);
+    a64_cbnz(b, 1, JT2, 0);
+
+    g_chain_target = to;
+    emit_const_lit(b, JT1, retaddr);
+    uint32_t *adr_site = a64_label(b);
+    a64_emit32(b, 0x10000000u | (uint32_t)JT0);
+    a64_stp_pre(b, JT1, JT0, 31, -16);
+    emit_stack_push64(b, insn, hs, JT1);
+    uint32_t *pb_callee = a64_label(b);
+    a64_emit32(b, 0x94000000u);
+    uint32_t *cont = a64_label(b);
+    patch_local_adr(adr_site, cont, JT0);
+    g_tail_gap = 0;
+    uint32_t *pb_ret = emit_body_chain_tail(b, retaddr, 0, epi_sites, n_epi);
+    if (g_split_hot && g_n_cold_exit < COLD_EXIT_MAX) {
+        g_cold_exit[g_n_cold_exit++] = (ColdExit){ .site = pb_callee, .rip = to, .link = 1 };
+    } else {
+        uint32_t *callee_fb = a64_label(b);
+        *pb_callee = 0x94000000u | ((uint32_t)(callee_fb - pb_callee) & 0x03ffffffu);
+        a64_mov_imm64(b, JT0, to);
+        a64_str(b, 8, JT0, 20, RIP_OFF);
+        a64_mov_imm64(b, 0, OCERZ_STEP_OK);
+        epi_sites[*n_epi] = a64_label(b);
+        a64_b(b, 0);
+        (*n_epi)++;
+    }
+    g_chain_target = 0;
+
+    split_go_cold(b);
+    a64_patch_cbz(moved, a64_label(b));
+    emit_const_lit(b, JT2, retaddr);
+    uint32_t *adr_ind = a64_label(b);
+    a64_emit32(b, 0x10000000u | (uint32_t)JT0);
+    a64_stp_pre(b, JT2, JT0, 31, -16);
+    emit_stack_push64(b, insn, hs, JT2);
+    uint32_t *cont_ind = NULL;
+    g_ind_call_cont = &cont_ind;
+    g_ind_call_tocont = NULL;
+    emit_indirect_tail(b, epi_sites, n_epi);
+    uint32_t *to_cont = g_ind_call_tocont;
+    g_ind_call_cont = NULL;
+    assert(cont_ind && to_cont && "slot call: no continuation site");
+    patch_local_adr(adr_ind, cont_ind, JT0);
+    a64_patch_b(to_cont, cont);
+
+    g_jcc_edge[0].target_rip = to;
+    g_jcc_edge[0].patch_b = pb_callee;
+    g_jcc_edge[0].cond_site = NULL;
+    g_jcc_edge[0].kind = EDGE_BODY;
+    g_jcc_edge[0].pin_class = 3;
+    g_jcc_edge[1].target_rip = retaddr;
+    g_jcc_edge[1].patch_b = pb_ret;
+    g_jcc_edge[1].cond_site = NULL;
+    g_jcc_edge[1].kind = EDGE_BODY;
+    g_jcc_edge[1].pin_class = 3;
+    g_n_jcc_edges = 2;
+    return 1;
+}
+
 static int emit_indirect_call(A64Buf *b, const X86Insn *insn, uint32_t **exit_sites,
                               int *n_exits, uint32_t **epi_sites, int *n_epi)
 {
@@ -21260,6 +21402,8 @@ static int emit_indirect_call(A64Buf *b, const X86Insn *insn, uint32_t **exit_si
         int fast3 = g_pin_class == 3 && pin_slot(OCERZ_RSP) >= 0 && stack_plain_access_ok() &&
                     stack_fast() && !g_no_chain &&
                     !g_no_ras && ras_body_only() && !no_blret_i;
+        if (fast3 && emit_slot_call(b, insn, retaddr, epi_sites, n_epi))
+            return 1;
         if (fast3) {
             int hs = pin_hreg(pin_slot(OCERZ_RSP));
             emit_const_lit(b, JT2, retaddr);
@@ -21284,13 +21428,19 @@ static int emit_indirect_call(A64Buf *b, const X86Insn *insn, uint32_t **exit_si
             uint32_t *cont = NULL;
             g_ind_call_cont = &cont;
             g_ind_call_tocont = NULL;
+            g_ind_call_ret_rip = retaddr;
+            g_ind_call_pbret = NULL;
             emit_indirect_tail(b, epi_sites, n_epi);
+            g_ind_call_ret_rip = 0;
             uint32_t *to_cont = g_ind_call_tocont;
             g_ind_call_cont = NULL;
-            if (cont && to_cont) {
+            if (cont && (to_cont || g_ind_call_pbret)) {
                 patch_local_adr(adr_site, cont, JT0);
-                a64_patch_b(to_cont, a64_label(b));
-                uint32_t *pb_ret = emit_body_chain_tail(b, retaddr, 0, epi_sites, n_epi);
+                uint32_t *pb_ret = g_ind_call_pbret;
+                if (to_cont) {
+                    a64_patch_b(to_cont, a64_label(b));
+                    pb_ret = emit_body_chain_tail(b, retaddr, 0, epi_sites, n_epi);
+                }
                 g_jcc_edge[0].target_rip = retaddr;
                 g_jcc_edge[0].patch_b = pb_ret;
                 g_jcc_edge[0].cond_site = NULL;
@@ -27007,10 +27157,11 @@ static JitBlock *translate_one(OcerzJit *jit, uint64_t rip, int mode32)
         switch (term->op) {
         case OCERZ_OP_JMP: {
             uint64_t slot_to;
+            int slot_kind;
             if (term->ops[0].kind == OCERZ_OPK_IMM)
                 seam_seed = xlive_succ_live(jit, term->ops[0].imm);
-            else if (!mode32 && slot_value_now(&term->ops[0], &slot_to))
-                seam_seed = xlive_succ_live(jit, slot_to);
+            else if (!mode32 && (slot_kind = slot_flow_target(&term->ops[0], &slot_to)))
+                seam_seed = slot_kind == 2 ? 0 : xlive_succ_live(jit, slot_to);
             else if (jmp_reg_flags_dead(blk->insns, n))
                 seam_seed = 0;
             break;
@@ -28486,8 +28637,10 @@ promo_push_fallthrough:
         static FILE *g_jf;
         static uint64_t g_jd_lo, g_jd_hi;
         static int g_jd_brief;
+        static const char *g_jd_image;
         if (g_jitdis < 0) {
             g_jd_brief = getenv("OCERZ_JITDIS_BRIEF") ? 1 : 0;
+            g_jd_image = getenv("OCERZ_JITDIS_MAIN");
             const char *p = getenv("OCERZ_JITDIS");
             g_jitdis = p ? 1 : 0;
             const char *lo = getenv("OCERZ_JITDIS_LO"), *hi = getenv("OCERZ_JITDIS_HI");
@@ -28500,7 +28653,12 @@ promo_push_fallthrough:
                 if (g_jf) setvbuf(g_jf, NULL, _IOFBF, 1u << 20);
             }
         }
-        if (g_jitdis > 0 && g_jf && blk->insn_off && rip >= g_jd_lo && rip < g_jd_hi) {
+        /* OCERZ_JITDIS_MAIN=1: LO and HI are addresses in the main executable as otool prints them, wherever it was
+           loaded, so a position-independent program can be dumped one function at a time */
+        uint64_t jd_rip = rip;
+        if (g_jitdis > 0 && g_jd_image)
+            jd_rip = ocerz_main_mh && rip >= ocerz_main_mh ? rip - ocerz_main_mh + 0x100000000ull : 0;
+        if (g_jitdis > 0 && g_jf && blk->insn_off && jd_rip >= g_jd_lo && jd_rip < g_jd_hi) {
             char tb[128];
             uint32_t epi = (uint32_t)(exit_label - entry);
             fprintf(g_jf, "BLOCK rip=%#llx host=%p words=%u n_insns=%d inlined=%d slow=%d"
@@ -32082,6 +32240,40 @@ static int tier_take(const OcerzJit *jit, JitBlock **grp, int *n, int from, JitB
     return 1;
 }
 
+/*
+ * A block of the function whose first instruction another member also holds,
+ * past its own first, is that member's fall-through laid out on its own: the
+ * first tier made it when something entered there, and the member's superblock
+ * runs the same code inline.  When no member branches to it, nothing in the
+ * new layout enters it, so it is not laid out again and stays as it is, still
+ * live for whatever outside the function might enter it; laid out, it was a
+ * call sequence or more of hot words nothing ran.  The function's first block
+ * always stays.  OCERZ_TIER_KEEP_COVERED=1 lays such blocks out too.
+ */
+static void tier_drop_covered(JitBlock **grp, int *n, int from)
+{
+    if (ENV_ON("OCERZ_TIER_KEEP_COVERED"))
+        return;
+    int m = from + 1;
+    for (int i = from + 1; i < *n; i++) {
+        JitBlock *c = grp[i];
+        uint64_t a = blk_rip(c);
+        int covered = 0, entered = 0;
+        for (int o = from; o < *n && !entered; o++) {
+            JitBlock *b = grp[o];
+            if (b == c)
+                continue;
+            for (int k = 1; !covered && k < b->n_insns; k++)
+                covered = blk_insn_rip(b, k) == a;
+            for (int e = 0; e < b->n_edges && !entered; e++)
+                entered = b->edges[e].target_rip == a;
+        }
+        if (!covered || entered)
+            grp[m++] = c;
+    }
+    *n = m;
+}
+
 /* The blocks of one function, from the one at grp[from] on: what it reaches and what reaches it, but for calls. */
 static void tier_function(const OcerzJit *jit, JitBlock **grp, int *n, int from)
 {
@@ -32096,6 +32288,7 @@ static void tier_function(const OcerzJit *jit, JitBlock **grp, int *n, int from)
                 tier_take(jit, grp, n, from, p);
         }
     }
+    tier_drop_covered(grp, n, from);
     for (int i = from + 1; i < *n; i++)
         for (int j = i; j > from && blk_rip(grp[j - 1]) > blk_rip(grp[j]); j--) {
             JitBlock *t = grp[j];
@@ -32172,6 +32365,13 @@ static int tier_promote(struct OcerzVM *vm, OcerzJit *jit, JitBlock *x)
     g_tier2 = 1;
     for (int i = 0; i < n && !jit->stop_requested && !jit_space_low(jit); i++) {
         if (!ocerz_addr_readable(rips[i]) || !ocerz_addr_readable(rips[i] + 14))
+            continue;
+        /* two blocks of one address, a placed continuation and the block itself, are both retired above and laid
+           out once: the second translation only replaced the first in the cache and left its words in the window */
+        int again = 0;
+        for (int k = 0; k < i && !again; k++)
+            again = rips[k] == rips[i];
+        if (again)
             continue;
         g_plain_mem = jit_plain_now(jit) || ocerz_dyldapi_memfn(rips[i]);
         for (int r = 0; r < 16; r++)

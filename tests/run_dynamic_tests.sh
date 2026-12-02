@@ -1224,6 +1224,9 @@ run_file_case dsmc_ras tests/dynamic/smc_ras.c 'OK'
 # rewritten code reached through a branch on one bit (tbz, tbnz), which the unlinking did not read
 run_file_case dsmc_tbz tests/dynamic/smc_tbz.c 'OK'
 run_file_case dpsc_call_retire tests/dynamic/psc_call_retire.c 'OK'
+# calls through a rip-relative slot, made direct while the slot holds what it held at translation (emit_slot_call)
+run_file_case dslot_call tests/dynamic/slot_call.c 'OK' -O1
+run_native_file_case dslot_call_native tests/dynamic/slot_call.c 'OK' -O1
 run_file_case dsmc_chain tests/dynamic/smc_chain.c 'OK'
 # every chain through a veneer, as far targets are chained in a big process
 export OCERZ_FORCE_VENEER=1
@@ -2089,6 +2092,7 @@ tier_rerun() {
     fi
 }
 tier_rerun "$TMP/dind_many" tests/dynamic/ind_many.out
+tier_rerun "$TMP/dslot_call" tests/dynamic/slot_call.out
 tier_rerun "$TMP/dind_many_low/dind_many_low" tests/dynamic/ind_many.out
 tier_rerun "$TMP/drep_string" tests/dynamic/rep_string.out
 tier_rerun "$TMP/drep_string_low/drep_string_low" tests/dynamic/rep_string.out
