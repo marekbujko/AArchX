@@ -1227,6 +1227,9 @@ run_file_case dpsc_call_retire tests/dynamic/psc_call_retire.c 'OK'
 # calls through a rip-relative slot, made direct while the slot holds what it held at translation (emit_slot_call)
 run_file_case dslot_call tests/dynamic/slot_call.c 'OK' -O1
 run_native_file_case dslot_call_native tests/dynamic/slot_call.c 'OK' -O1
+# add rsp, N folded into the pops after it, and a ret without a test of the host return address (emit_add_rsp_pops, RAS_SENTINEL)
+run_file_case depi_fold tests/dynamic/epi_fold.c 'OK' -O1
+run_native_file_case depi_fold_native tests/dynamic/epi_fold.c 'OK' -O1
 # lea with a displacement too wide for one add (emit_lea)
 run_file_case dlea_wide tests/dynamic/lea_wide.c 'OK' -O1
 run_native_file_case dlea_wide_native tests/dynamic/lea_wide.c 'OK' -O1
@@ -2097,6 +2100,7 @@ tier_rerun() {
 tier_rerun "$TMP/dind_many" tests/dynamic/ind_many.out
 tier_rerun "$TMP/dslot_call" tests/dynamic/slot_call.out
 tier_rerun "$TMP/dlea_wide" tests/dynamic/lea_wide.out
+tier_rerun "$TMP/depi_fold" tests/dynamic/epi_fold.out
 tier_rerun "$TMP/dind_many_low/dind_many_low" tests/dynamic/ind_many.out
 tier_rerun "$TMP/drep_string" tests/dynamic/rep_string.out
 tier_rerun "$TMP/drep_string_low/drep_string_low" tests/dynamic/rep_string.out

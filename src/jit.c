@@ -3531,6 +3531,16 @@ static void yc_reload_all(A64Buf *b);
 #define FCMP_MEM_OFF ((uint32_t)offsetof(OcerzCPU, jit_fcmp_mem))
 #define RAS_OFF ((uint32_t)offsetof(OcerzCPU, ras))
 #define JIT_FP_OFF ((uint32_t)offsetof(OcerzCPU, jit_fp))
+/*
+ * The pair at the bottom of a frame's host return stack, under the first real
+ * one: a ret that pops it finds the stack empty.  Its guest half is a
+ * non-canonical address no 64-bit return address equals, so the compare of
+ * the popped return address with it always fails and a 64-bit ret needs no
+ * test of the host half for zero; the miss path tells it from a stale pair by
+ * that value and pushes it back.  A 32-bit return to address 0 carries the
+ * same value (JIT_KEY_M32), so the 32-bit pops keep their test.
+ */
+#define RAS_SENTINEL 0x8000000000000000ull
 static int host_ras_enabled(void)
 {
     static int en = -1;
@@ -19619,6 +19629,7 @@ static int emit_call_ret32(A64Buf *b, const X86Insn *insn,
                 a64_patch_bcond(stale, a64_label(b));
                 a64_patch_cbz(null, a64_label(b));
                 /* The sentinel pair sits on the frame's saved registers: put it back. */
+                if (!a64_try_eor_imm(b, 1, JTF, JTF, RAS_SENTINEL)) { a64_mov_imm64(b, JTU, RAS_SENTINEL); a64_eor_reg(b, 1, JTF, JTF, JTU, 0); }
                 uint32_t *keep = a64_label(b);
                 a64_cbnz(b, 1, JTF, 0);
                 a64_sub_imm(b, 1, 31, 31, 16);
@@ -20003,7 +20014,9 @@ static int emit_call_ret(A64Buf *b, const X86Insn *insn, uint32_t **exit_sites,
             else { a64_ldr(b, 8, JTF, JTA, RAS_OFF); a64_ldr(b, 8, host_reg, JTA, RAS_OFF + 8); }
             a64_subs_reg(b, 1, A64_ZR, JTF, JT1, 0);
             ras_stale[nst] = a64_label(b); a64_bcond(b, A64_NE, 0); nst++;
-            ras_stale[nst] = a64_label(b); a64_cbz(b, 1, host_reg, 0); nst++;
+            if (!hostras || ENV_ON("OCERZ_RET_NULL_TEST")) {
+                ras_stale[nst] = a64_label(b); a64_cbz(b, 1, host_reg, 0); nst++;
+            }
 
             if (!hostras) a64_str(b, 4, JT2, 20, RAS_TOP_OFF);
 
@@ -20050,10 +20063,12 @@ static int emit_call_ret(A64Buf *b, const X86Insn *insn, uint32_t **exit_sites,
                 a64_ldr(b, 8, JTU, JTA, 0); a64_add_imm(b, 1, JTU, JTU, 1); a64_str(b, 8, JTU, JTA, 0);
                 a64_mov_imm64(b, JTA, (uint64_t)(uintptr_t)ps_retsite_counter(insn->rip));
                 a64_ldr(b, 8, JTU, JTA, 0); a64_add_imm(b, 1, JTU, JTU, 1); a64_str(b, 8, JTU, JTA, 0);
-                uint32_t *nz = a64_label(b); a64_cbnz(b, 1, JTF, 0);
+                a64_mov_imm64(b, JTU, hostras ? RAS_SENTINEL : 0);
+                a64_subs_reg(b, 1, A64_ZR, JTF, JTU, 0);
+                uint32_t *nz = a64_label(b); a64_bcond(b, A64_NE, 0);
                 a64_mov_imm64(b, JTA, (uint64_t)(uintptr_t)&ps_ras_sentinel);
                 a64_ldr(b, 8, JTU, JTA, 0); a64_add_imm(b, 1, JTU, JTU, 1); a64_str(b, 8, JTU, JTA, 0);
-                a64_patch_cbz(nz, a64_label(b));
+                a64_patch_bcond(nz, a64_label(b));
             }
             uint32_t *skip_rip = NULL;
             if (fast3 && ras_body_only()) { skip_rip = a64_label(b); a64_b(b, 0); }
@@ -20075,6 +20090,7 @@ static int emit_call_ret(A64Buf *b, const X86Insn *insn, uint32_t **exit_sites,
                     a64_patch_cbz(ras_stale[i], null_pop ? null_pop : miss_pop);
             }
             if (hostras) {
+                if (!a64_try_eor_imm(b, 1, JTF, JTF, RAS_SENTINEL)) { a64_mov_imm64(b, JTU, RAS_SENTINEL); a64_eor_reg(b, 1, JTF, JTF, JTU, 0); }
                 uint32_t *keep = a64_label(b); a64_cbnz(b, 1, JTF, 0);
                 a64_sub_imm(b, 1, 31, 31, 16);
                 a64_patch_cbz(keep, a64_label(b));
@@ -24040,6 +24056,65 @@ static int emit_stack_run(A64Buf *b, const X86Insn *insns, int i, int n)
         g_mov_skip[m] = 1;
     return k;
 }
+/*
+ * add rsp, N right before a run of pops, as an epilogue drops its locals and
+ * restores the registers it saved: the pops load N bytes above rsp, paired as
+ * a run of pops pairs them (from the top), and rsp moves once, after them, by
+ * N plus the pops.  That was an add, the loads and a second add, each load
+ * waiting for the first add.  A fault in a load restarts at the add with only
+ * loaded registers changed.  Only when nothing reads the add's flags, and only
+ * where emit_stack_run itself would pair the pops.  OCERZ_NO_EPI_FOLD=1 turns
+ * it off.
+ */
+static int emit_add_rsp_pops(A64Buf *b, const X86Insn *insns, int i, int n)
+{
+    const X86Insn *a = &insns[i];
+    const X86Operand *d = &a->ops[0], *v = &a->ops[1];
+    if (a->op != OCERZ_OP_ADD || a->mode32 || a->opsize != 8 || a->seg != OCERZ_SEG_NONE || a->nops != 2) return 0;
+    if (d->kind != OCERZ_OPK_REG || d->high8 || d->size != 8 || d->reg != OCERZ_RSP) return 0;
+    if (v->kind != OCERZ_OPK_IMM) return 0;
+    int64_t imm = (int64_t)v->imm;
+    if (imm <= 0 || imm > 240 || (imm & 7)) return 0;
+    if (ENV_ON("OCERZ_NO_EPI_FOLD") || getenv("OCERZ_NO_STACK_RUN") || ENV_ON("OCERZ_NO_STACK_PAIR")) return 0;
+    if (!stack_plain_access_ok() || g_lazy_end >= 0 || g_rsp_lag || g_ic_kind[i] || g_promo_reg[i]) return 0;
+    int direct = g_lowptr;
+    if (!g_lowstack) {
+        if (g_pin_class != 3 || pin_slot(OCERZ_RSP) < 0 || !jgb_usable() || stack_guard_needed()) return 0;
+        direct = stack_identity() || rsp_is_ptr();
+    }
+    int regs[STACK_RUN_MAX], k = 0, last = i;
+    for (int j = i + 1; j < n && k < STACK_RUN_MAX; j++) {
+        if (g_mov_skip[j] || g_ic_kind[j] || g_promo_reg[j]) break;
+        int r = stack_pair_reg(&insns[j], OCERZ_OP_POP);
+        if (r < 0) break;
+        int dup = 0;
+        for (int m = 0; m < k; m++) dup |= regs[m] == r;
+        if (dup) break;
+        regs[k++] = r;
+        last = j;
+    }
+    if (k < 1) return 0;
+    uint8_t lo[STACK_RUN_MAX] = {0};
+    if (getenv("OCERZ_NO_STACK_RUN_MIRROR")) {
+        for (int j = 0; j + 1 < k; j += 2) lo[j] = 1;
+    } else {
+        for (int j = k - 1; j > 0; j -= 2) lo[j - 1] = 1;
+    }
+    int hs = pin_hreg(pin_slot(OCERZ_RSP)), base = hs;
+    if (!direct) {
+        a64_add_reg(b, 1, JTA, hs, JGB, 0);
+        base = JTA;
+    }
+    for (int j = 0; j < k; j += 1 + lo[j]) {
+        int32_t off = (int32_t)imm + 8 * j;
+        if (lo[j]) a64_ldp_off(b, regs[j], regs[j + 1], base, off);
+        else a64_ldr(b, 8, regs[j], base, (uint32_t)off);
+    }
+    a64_add_imm(b, 1, hs, hs, (uint32_t)(imm + 8 * k));
+    for (int m = i + 1; m <= last; m++)
+        g_mov_skip[m] = 1;
+    return 1;
+}
 static int low_splice_ok(const X86Insn *insn)
 {
     static int off = -1;
@@ -27101,7 +27176,8 @@ static JitBlock *translate_one(OcerzJit *jit, uint64_t rip, int mode32)
     if (g_pin_class == 3 && host_ras_enabled()) {
         a64_add_imm(&b, 1, JT0, 31, 0);
         a64_str(&b, 8, JT0, 20, JIT_FP_OFF);
-        a64_stp_pre(&b, 31, 31, 31, -16);
+        a64_mov_imm64(&b, JT0, RAS_SENTINEL);
+        a64_stp_pre(&b, JT0, 31, 31, -16);
     }
 
     uint32_t *loop_poll_exit = NULL;
@@ -28060,6 +28136,10 @@ promo_push_fallthrough:
             continue;
         }
         if (i + 1 < n && !g_mov_skip[i + 1] && emit_mov128_pair(&b, insn, &blk->insns[i + 1], i)) {
+            blk->n_inlined++;
+            continue;
+        }
+        if (i + 1 < n && !g_mov_skip[i + 1] && !fl_need[i] && emit_add_rsp_pops(&b, blk->insns, i, n)) {
             blk->n_inlined++;
             continue;
         }
