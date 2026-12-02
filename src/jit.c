@@ -7924,6 +7924,17 @@ static int emit_lea(A64Buf *b, const X86Insn *insn)
         a64_add_reg(b, d->size == 8, pin_hreg(ds), pin_hreg(bs), pin_hreg(is), s->scale & 3);
         return 1;
     }
+    /* A displacement too wide for an add's immediate: built in a scratch register and added into the destination's
+       own register, where the base was copied to a second scratch register and the sum moved. */
+    if (ds >= 0 && !s->riprel && !host_rsp_operand && insn->addrsize == 8 && bs >= 0 &&
+        (s->index == OCERZ_REG_NONE || is >= 0)) {
+        int sf = d->size == 8;
+        a64_mov_imm64(b, JT2, (uint64_t)s->disp);
+        if (is >= 0)
+            a64_add_reg(b, 1, JT2, JT2, pin_hreg(is), s->scale & 3);
+        a64_add_reg(b, sf, pin_hreg(ds), pin_hreg(bs), JT2, 0);
+        return 1;
+    }
     if (ds >= 0 && !s->riprel && !host_rsp_operand && insn->addrsize == 8 &&
         s->base == OCERZ_REG_NONE && is >= 0 && s->disp >= -4095 && s->disp <= 4095) {
         int sf = d->size == 8;
@@ -20273,6 +20284,7 @@ static int g_ind_treg = JT1;
 /* Set for one emit_indirect_tail whose target register holds a 32-bit block's key. */
 static int g_ind_m32;
 static uint64_t g_dbg_ind_src;
+static void ind_site_note(uint64_t rip, JitPscEnt *psc);
 static void emit_indirect_tail(A64Buf *b, uint32_t **epi_sites, int *n_epi)
 {
     {
@@ -20290,6 +20302,8 @@ static void emit_indirect_tail(A64Buf *b, uint32_t **epi_sites, int *n_epi)
     g_ind_m32 = 0;
     if (g_pin_class == 3 && g_n_raslit < RASLIT_MAX && !ENV_ON("OCERZ_NO_PSC"))
         psc = psc_alloc();
+    if (psc && g_ind_call_cont && !m32 && !g_tier2 && g_dbg_ind_src)
+        ind_site_note(g_dbg_ind_src, psc);
     uint32_t *psc_miss = NULL;
     if (psc) {
         g_raslit[g_n_raslit].site = a64_label(b);
@@ -21311,15 +21325,12 @@ static int emit_bridge_fastcall32_body(A64Buf *b, const X86Insn *insns, int i,
  * blr before, and the return landed on a branch to the code after the probe.
  * The comparison leaves the flags alone.  OCERZ_NO_SLOT_CALL=1 turns it off.
  */
-static int emit_slot_call(A64Buf *b, const X86Insn *insn, uint64_t retaddr, uint32_t **epi_sites, int *n_epi)
+static int emit_known_call(A64Buf *b, const X86Insn *insn, uint64_t retaddr, uint64_t to, uint32_t **epi_sites,
+                           int *n_epi)
 {
-    uint64_t to;
-    if (ENV_ON("OCERZ_NO_SLOT_CALL") || !host_ras_enabled() || g_ind_treg != JT1 ||
-        !slot_guest_target(&insn->ops[0], &to))
-        return 0;
     int hs = pin_hreg(pin_slot(OCERZ_RSP));
     emit_const_lit(b, JT2, to);
-    a64_eor_reg(b, 1, JT2, JT2, JT1, 0);
+    a64_eor_reg(b, 1, JT2, JT2, g_ind_treg, 0);
     uint32_t *moved = a64_label(b);
     a64_cbnz(b, 1, JT2, 0);
 
@@ -21380,6 +21391,87 @@ static int emit_slot_call(A64Buf *b, const X86Insn *insn, uint64_t retaddr, uint
     return 1;
 }
 
+static int emit_slot_call(A64Buf *b, const X86Insn *insn, uint64_t retaddr, uint32_t **epi_sites, int *n_epi)
+{
+    uint64_t to;
+    if (ENV_ON("OCERZ_NO_SLOT_CALL") || !host_ras_enabled() || g_ind_treg != JT1 ||
+        !slot_guest_target(&insn->ops[0], &to))
+        return 0;
+    return emit_known_call(b, insn, retaddr, to, epi_sites, n_epi);
+}
+
+/*
+ * The per-site cache of every indirect call site, by the site's rip, so that a
+ * hot function's second translation can ask where the first one's calls went.
+ * Entries are written when the first tier allocates a call site's cache and
+ * read under the JIT lock; a site seen again replaces its entry.
+ */
+#define IND_SITE_N 65536u
+static struct { uint64_t rip; JitPscEnt *psc; } g_ind_site[IND_SITE_N];
+static size_t ind_site_slot(uint64_t rip)
+{
+    return (size_t)((rip * 0x9e3779b97f4a7c15ull) >> 40) & (IND_SITE_N - 1);
+}
+static void ind_site_note(uint64_t rip, JitPscEnt *psc)
+{
+    size_t i = ind_site_slot(rip);
+    for (int k = 0; k < 8; k++, i = (i + 1) & (IND_SITE_N - 1))
+        if (!g_ind_site[i].rip || g_ind_site[i].rip == rip)
+            break;
+    g_ind_site[i].rip = rip;
+    g_ind_site[i].psc = psc;
+}
+static JitPscEnt *ind_site_find(uint64_t rip)
+{
+    size_t i = ind_site_slot(rip);
+    for (int k = 0; k < 8; k++, i = (i + 1) & (IND_SITE_N - 1)) {
+        if (g_ind_site[i].rip == rip)
+            return g_ind_site[i].psc;
+        if (!g_ind_site[i].rip)
+            return NULL;
+    }
+    return NULL;
+}
+
+/*
+ * A call through a register or a table, call [rax+0x18] as a virtual method is
+ * called, whose site has only ever reached one function.  Its first
+ * translation's per-site cache says so: an entry's rip word is the target with
+ * its column's retire generation above bit 48 (and the key's flag bits higher
+ * still), filled in the column the target hashes to, so every entry that is
+ * filled and in its own column names a target, retired or not.  When all of
+ * them name the same one and the JIT has a block for it, the second
+ * translation compares the loaded target with it and makes the direct call
+ * emit_known_call makes, the per-site cache taking any other target, out of the
+ * hot code.  A site whose cache holds two targets keeps the cache.
+ * OCERZ_NO_MONO_CALL=1 turns it off.
+ */
+static int emit_mono_call(A64Buf *b, const X86Insn *insn, uint64_t retaddr, uint32_t **epi_sites, int *n_epi)
+{
+    if (!g_tier2 || ENV_ON("OCERZ_NO_MONO_CALL") || !host_ras_enabled() || !g_xlat_jit)
+        return 0;
+    const JitPscEnt *t = ind_site_find(insn->rip);
+    if (!t)
+        return 0;
+    uint64_t to = 0;
+    for (unsigned k = 0; k < PSC_N; k++) {
+        uint64_t r = __atomic_load_n(&t[k].rip, __ATOMIC_RELAXED);
+        if (r == PSC_EMPTY_RIP || !__atomic_load_n(&t[k].body, __ATOMIC_RELAXED))
+            continue;
+        uint64_t a = r & ((1ull << PSC_GEN_SHIFT) - 1);
+        unsigned col = (unsigned)(((psc_mix_on() ? a ^ (a >> 5) : a) >> 2) & (PSC_N - 1));
+        if (col != k || !a)
+            continue;
+        if (to && a != to)
+            return 0;
+        to = a;
+    }
+    JitBlock *c = to ? cache_lookup(g_xlat_jit, to, 0) : NULL;
+    if (!c || !c->code)
+        return 0;
+    return emit_known_call(b, insn, retaddr, to, epi_sites, n_epi);
+}
+
 static int emit_indirect_call(A64Buf *b, const X86Insn *insn, uint32_t **exit_sites,
                               int *n_exits, uint32_t **epi_sites, int *n_epi)
 {
@@ -21402,7 +21494,8 @@ static int emit_indirect_call(A64Buf *b, const X86Insn *insn, uint32_t **exit_si
         int fast3 = g_pin_class == 3 && pin_slot(OCERZ_RSP) >= 0 && stack_plain_access_ok() &&
                     stack_fast() && !g_no_chain &&
                     !g_no_ras && ras_body_only() && !no_blret_i;
-        if (fast3 && emit_slot_call(b, insn, retaddr, epi_sites, n_epi))
+        if (fast3 && (emit_slot_call(b, insn, retaddr, epi_sites, n_epi) ||
+                      emit_mono_call(b, insn, retaddr, epi_sites, n_epi)))
             return 1;
         if (fast3) {
             int hs = pin_hreg(pin_slot(OCERZ_RSP));

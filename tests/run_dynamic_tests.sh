@@ -1227,6 +1227,9 @@ run_file_case dpsc_call_retire tests/dynamic/psc_call_retire.c 'OK'
 # calls through a rip-relative slot, made direct while the slot holds what it held at translation (emit_slot_call)
 run_file_case dslot_call tests/dynamic/slot_call.c 'OK' -O1
 run_native_file_case dslot_call_native tests/dynamic/slot_call.c 'OK' -O1
+# lea with a displacement too wide for one add (emit_lea)
+run_file_case dlea_wide tests/dynamic/lea_wide.c 'OK' -O1
+run_native_file_case dlea_wide_native tests/dynamic/lea_wide.c 'OK' -O1
 run_file_case dsmc_chain tests/dynamic/smc_chain.c 'OK'
 # every chain through a veneer, as far targets are chained in a big process
 export OCERZ_FORCE_VENEER=1
@@ -2093,6 +2096,7 @@ tier_rerun() {
 }
 tier_rerun "$TMP/dind_many" tests/dynamic/ind_many.out
 tier_rerun "$TMP/dslot_call" tests/dynamic/slot_call.out
+tier_rerun "$TMP/dlea_wide" tests/dynamic/lea_wide.out
 tier_rerun "$TMP/dind_many_low/dind_many_low" tests/dynamic/ind_many.out
 tier_rerun "$TMP/drep_string" tests/dynamic/rep_string.out
 tier_rerun "$TMP/drep_string_low/drep_string_low" tests/dynamic/rep_string.out
@@ -2106,6 +2110,29 @@ tier_rerun "$TMP/dx87_arith" tests/dynamic/x87_arith.out
 # A double loop the second tier lays out again while a thread runs it: the loop's stop target has to write its lanes
 # back to the xmm registers as its own exit does (stop_flush_emit in src/jit.c), or the copy starts from the values
 # the loop was entered with.  The sampler is fast here so that it finds the loop running; the sums are Rosetta's.
+# a vtable call site that has reached one target, laid out again as a comparison and a direct call (emit_mono_call)
+if clang -arch x86_64 -O1 -fno-optimize-sibling-calls -o "$TMP/dmono_call" tests/dynamic/mono_call.c 2>/dev/null; then
+    for mode in cache native nomono; do
+        export OCERZ_TIER=2
+        case $mode in
+            native) run_bounded "$TMP/dmono_call.$mode.out" "$TMP/dmono_call.$mode.err" "$OCERZ" -native "$TMP/dmono_call" ;;
+            nomono) export OCERZ_NO_MONO_CALL=1
+                    run_bounded "$TMP/dmono_call.$mode.out" "$TMP/dmono_call.$mode.err" "$OCERZ" "$TMP/dmono_call"
+                    unset OCERZ_NO_MONO_CALL ;;
+            *) run_bounded "$TMP/dmono_call.$mode.out" "$TMP/dmono_call.$mode.err" "$OCERZ" "$TMP/dmono_call" ;;
+        esac
+        got_code=$?
+        unset OCERZ_TIER
+        if [ "$got_code" = 0 ] && cmp -s "$TMP/dmono_call.$mode.out" tests/dynamic/mono_call.out; then
+            echo "PASS dmono_call-$mode"; pass=$((pass+1))
+        else
+            echo "FAIL dmono_call-$mode (exit=$got_code; first difference: $(diff tests/dynamic/mono_call.out "$TMP/dmono_call.$mode.out" | sed -n 2p))"
+            fail=$((fail+1))
+        fi
+    done
+else
+    echo "FAIL dmono_call (build)"; fail=$((fail+1))
+fi
 if clang -arch x86_64 -O1 -o "$TMP/dtier_fp_loop" tests/dynamic/tier_fp_loop.c 2>/dev/null; then
     for mode in cache native; do
         export OCERZ_TIER_USEC=500
